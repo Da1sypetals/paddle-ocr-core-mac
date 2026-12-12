@@ -660,19 +660,13 @@ impl LanguageAttention {
         let shape = x.shape().to_vec();
         let b = shape[0];
         let l = shape[1];
-        let mut queries = self
-            .q_proj
-            .forward(x)?
+        let mut queries = self.q_proj.forward(x)?
             .reshape(&[b, l, self.n_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
-        let mut keys = self
-            .k_proj
-            .forward(x)?
+        let mut keys = self.k_proj.forward(x)?
             .reshape(&[b, l, self.n_kv_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
-        let mut values = self
-            .v_proj
-            .forward(x)?
+        let mut values = self.v_proj.forward(x)?
             .reshape(&[b, l, self.n_kv_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
 
@@ -1004,7 +998,8 @@ impl PaddleOcrVlModel {
         print_stats("lm.prefill_logits", &logits);
 
         let mut generated: Vec<u32> = Vec::new();
-        let mut next_token = argmax_last(&logits)?;
+        let mut current_token = argmax_last_tensor(&logits)?;
+        let mut pending: Vec<Array> = vec![current_token.clone()];
         let mut cache_offset = seq_len;
         let decode_cos_sin = if max_tokens > 0 {
             let base = cache_offset + rope_delta;
@@ -1026,19 +1021,31 @@ impl PaddleOcrVlModel {
             None
         };
         for step in 0..max_tokens {
-            if next_token == config.eos_token_id {
-                break;
+            if step % 16 == 15 || step + 1 == max_tokens {
+                for token_tensor in &pending {
+                    token_tensor.eval()?;
+                }
+                let mut finished = false;
+                for token_tensor in pending.drain(..) {
+                    let id = token_tensor.as_slice::<i32>()[0];
+                    if id == config.eos_token_id {
+                        finished = true;
+                        break;
+                    }
+                    generated.push(id as u32);
+                }
+                if finished {
+                    break;
+                }
             }
-            generated.push(next_token as u32);
             if step + 1 >= max_tokens {
                 break;
             }
-            let token_arr = Array::from_slice::<i32>(&[next_token], &[1, 1]);
             let embeds = self
                 .language_model
                 .model
                 .embed_tokens
-                .forward(&token_arr)
+                .forward(&current_token)
                 .map_err(anyhow::Error::from)?;
             let (decode_cos, decode_sin) = decode_cos_sin.as_ref().unwrap();
             let cos1 = decode_cos.index((step as i32..step as i32 + 1, ..));
@@ -1050,7 +1057,8 @@ impl PaddleOcrVlModel {
                 false,
                 step + 1,
             )?;
-            next_token = argmax_last(&logits1)?;
+            current_token = argmax_last_tensor(&logits1)?;
+            pending.push(current_token.clone());
             cache_offset += 1;
         }
         tracing::debug!(
@@ -1065,16 +1073,14 @@ impl PaddleOcrVlModel {
     }
 }
 
-fn argmax_last(logits: &Array) -> Result<i32> {
+fn argmax_last_tensor(logits: &Array) -> MResult<Array> {
     let last = logits.index((
         ..,
         (logits.shape()[1] - 1)..logits.shape()[1],
         ..,
     ));
     let idx = mlx_rs::ops::indexing::argmax_axis(&last, -1, false)?;
-    let idx = idx.as_type::<i32>()?;
-    idx.eval()?;
-    Ok(idx.as_slice::<i32>()[0])
+    idx.as_type::<i32>()
 }
 
 fn merge_image_features(
