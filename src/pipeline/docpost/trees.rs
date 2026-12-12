@@ -139,10 +139,14 @@ impl TreeClassifier {
             clf.right = tensor_i32(tensors, "right")?;
             clf.feature = tensor_i32(tensors, "feature")?;
             clf.threshold = tensor_f64(tensors, "threshold")?;
-            clf.missing_left = tensor_i32(tensors, "missing_left")?
-                .iter()
-                .map(|&v| v != 0)
-                .collect();
+            clf.missing_left = match tensors.get("missing_left") {
+                Some(RawTensor::I32(v)) => v.iter().map(|&x| x != 0).collect(),
+                Some(RawTensor::U8(v)) => v.iter().map(|&x| x != 0).collect(),
+                _ => tensor_i32(tensors, "missing_left")?
+                    .iter()
+                    .map(|&x| x != 0)
+                    .collect(),
+            };
             clf.leaf_values = tensor_f64(tensors, "leaf_values")?;
             let base = tensor_f64(tensors, "base")?;
             clf.trees = clf.roots.len();

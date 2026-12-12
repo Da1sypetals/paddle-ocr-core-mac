@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use dockit_ocr::pipeline::docpost::features::GrayImage;
-use dockit_ocr::pipeline::docpost::{annotators, math_boundaries, postprocess, Ctx};
+use dockit_ocr::pipeline::docpost::{annotators, math_boundaries, postprocess, tables_stage, Ctx};
 use serde_json::{json, Value};
 
 fn main() {
@@ -50,6 +50,8 @@ fn main() {
     annotators::annotate_identity(&raw_pages, &mut prepared, &mut final_pages);
     annotators::annotate_integrity(&raw_pages, &mut prepared, &mut final_pages);
     annotators::annotate_source_text_structure(&raw_pages, &mut prepared, &mut final_pages);
+    let headings_final = final_pages.clone();
+    let tables_log = tables_stage::apply(&ctx, &mut prepared, &mut final_pages).unwrap();
 
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::write(
@@ -59,7 +61,7 @@ fn main() {
     .unwrap();
     std::fs::write(
         out_dir.join("final_pages.json"),
-        serde_json::to_string_pretty(&Value::Array(final_pages)).unwrap(),
+        serde_json::to_string_pretty(&Value::Array(headings_final)).unwrap(),
     )
     .unwrap();
     std::fs::write(
@@ -70,6 +72,16 @@ fn main() {
     std::fs::write(
         out_dir.join("source_events.json"),
         serde_json::to_string_pretty(&Value::Array(source_events)).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        out_dir.join("final_tables.json"),
+        serde_json::to_string_pretty(&Value::Array(final_pages.clone())).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        out_dir.join("tables_log.json"),
+        serde_json::to_string_pretty(&Value::Array(tables_log)).unwrap(),
     )
     .unwrap();
     println!("engine_check done");
