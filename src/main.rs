@@ -44,16 +44,16 @@ enum Commands {
         /// PaddleOCR-VL MLX 权重目录
         #[arg(long, default_value = "../checkpoints/PaddleOCR-VL-1.8-bf16")]
         vlm_dir: PathBuf,
-        /// PP-DocLayoutV3 MLX 权重目录
-        #[arg(long, default_value = "../checkpoints/PP-DocLayoutV3-MLX")]
+        /// PP-DocLayoutV4 MLX 权重目录
+        #[arg(long, default_value = "../checkpoints/PP-DocLayoutV4-MLX")]
         layout_dir: PathBuf,
     },
-    /// 对单张图片运行 PP-DocLayoutV3 版面分析（MLX）
+    /// 对单张图片运行 PP-DocLayoutV4 版面分析（MLX）
     LayoutTest {
         /// 图片路径
         image: PathBuf,
         /// MLX 权重目录
-        #[arg(long, default_value = "../checkpoints/PP-DocLayoutV3-MLX")]
+        #[arg(long, default_value = "../checkpoints/PP-DocLayoutV4-MLX")]
         layout_dir: PathBuf,
         /// 置信度阈值
         #[arg(long, default_value_t = 0.3)]
@@ -124,7 +124,7 @@ fn main() -> Result<()> {
             layout_dir,
             conf,
         } => {
-            let mut model = models::layout_v3::LayoutModel::load(&layout_dir)?;
+            let mut model = models::layout_v4::LayoutV4Model::load(&layout_dir)?;
             let image = image::open(&image)?;
             let boxes = model.detect(&image, conf)?;
             for b in &boxes {

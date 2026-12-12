@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use image::DynamicImage;
 
-use crate::models::layout_v3::LayoutModel;
+use crate::models::layout_v4::LayoutV4Model;
 use crate::models::paddleocr_vl::{load_config, load_tokenizer, PaddleOcrVlModel};
 use blocks::{construct_img_path, DocImage, PageBlock};
 use markdown::FinalBlock;
 
 const IMAGE_LABELS: &[&str] = &["image", "header_image", "footer_image"];
-const LAYOUT_THRESHOLD: f32 = 0.3;
+const LAYOUT_THRESHOLD: f32 = 0.5;
 const MAX_NEW_TOKENS: usize = 4096;
 const DEFAULT_MIN_PIXELS: i32 = 112896;
 const DEFAULT_MAX_PIXELS: i32 = 1003520;
@@ -42,7 +42,7 @@ struct VlmEntry {
 pub fn run_pdf(
     pdf_path: &Path,
     output_dir: &Path,
-    layout: &mut LayoutModel,
+    layout: &mut LayoutV4Model,
     vl_model: &mut PaddleOcrVlModel,
     vl_config: &crate::models::paddleocr_vl::ModelConfig,
     tokenizer: &tokenizers::Tokenizer,
@@ -75,9 +75,9 @@ pub fn run_pdf(
             });
             continue;
         }
-        let raw = layout.raw_boxes(page, LAYOUT_THRESHOLD)?;
+        let raw = layout.raw_boxes(page)?;
         let id2label = &layout.config_id2label;
-        let det_boxes = crate::pipeline::layout_post::layout_postprocess(
+        let det_boxes = crate::pipeline::layout_post::layout_postprocess_v4(
             raw,
             &|id| {
                 id2label
@@ -127,7 +127,6 @@ pub fn run_pdf(
         let filtered = crate::pipeline::layout_post::filter_boxes(&prep.det_boxes);
         let cropped = blocks::crop_by_boxes(page, &filtered);
         let merged = blocks::merge_blocks(cropped, &non_merge_labels);
-        let merged = blocks::merge_text_paragraphs(merged, page);
 
         let figures: Vec<(String, [i32; 4])> = prep
             .imgs_in_doc
@@ -355,7 +354,7 @@ pub fn run_pdf(
 }
 
 pub struct Models {
-    pub layout: LayoutModel,
+    pub layout: LayoutV4Model,
     pub vl: PaddleOcrVlModel,
     pub vl_config: crate::models::paddleocr_vl::ModelConfig,
     pub tokenizer: tokenizers::Tokenizer,
@@ -365,7 +364,7 @@ pub fn load_models(vlm_dir: &Path, layout_dir: &Path) -> Result<Models> {
     let vl_config = load_config(vlm_dir)?;
     let tokenizer = load_tokenizer(vlm_dir)?;
     let vl = PaddleOcrVlModel::load(vlm_dir, &vl_config)?;
-    let layout = LayoutModel::load(layout_dir)?;
+    let layout = LayoutV4Model::load(layout_dir)?;
     Ok(Models {
         layout,
         vl,

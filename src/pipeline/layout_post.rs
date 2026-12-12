@@ -1,4 +1,4 @@
-use crate::models::layout_v3::RawLayoutBox;
+use crate::models::layout_v4::LayoutV4Raw;
 
 /// 版面检测后处理后的检测框（对应 paddlex restructured_boxes 的 dict）。
 #[derive(Debug, Clone)]
@@ -9,6 +9,8 @@ pub struct DetBox {
     pub coordinate: [i32; 4],
     /// update_order_index 后的顺序；SKIP_ORDER_LABELS 中的标签为 0。
     pub order: i32,
+    /// 四边形角点绝对像素坐标（x1,y1,...,x4,y4），V4 模型给出。
+    pub quad: Option<[f32; 8]>,
 }
 
 pub const SKIP_ORDER_LABELS: &[&str] = &[
@@ -25,59 +27,47 @@ pub const SKIP_ORDER_LABELS: &[&str] = &[
     "aside_text",
 ];
 
-/// 1.0 版本 YAML layout_merge_bboxes_mode 中 "large" 的类别（按标签名，
-/// 对应 V4 的 chart/display_formula/doc_title/inline_formula/paragraph_title）。
-fn merge_mode_large(label: &str) -> bool {
-    matches!(
-        label,
-        "chart" | "formula" | "display_formula" | "inline_formula" | "doc_title" | "paragraph_title"
-    )
-}
-
-fn iou_rect(a: &[f32; 4], b: &[f32; 4]) -> f32 {
-    let x1 = a[0].max(b[0]);
-    let y1 = a[1].max(b[1]);
-    let x2 = a[2].min(b[2]);
-    let y2 = a[3].min(b[3]);
-    let inter = (x2 - x1 + 1.0).max(0.0) * (y2 - y1 + 1.0).max(0.0);
-    let area_a = (a[2] - a[0] + 1.0) * (a[3] - a[1] + 1.0);
-    let area_b = (b[2] - b[0] + 1.0) * (b[3] - b[1] + 1.0);
-    inter / (area_a + area_b - inter)
-}
-
-#[derive(Clone)]
 struct WorkBox {
     cls_id: i32,
     label: String,
     score: f32,
-    // 浮点像素坐标（unclip 之前为整数值）
     coord: [f32; 4],
+    quad: [f32; 8],
+    qi: i32,
     order: i32,
 }
 
-/// LayoutAnalysisProcess.apply 的矩形路径复刻（V3 无 quad/mask/polygon）。
-/// raw 为 detect 的原始框（归一化坐标、已过阈值），labels 为 cls_id→label。
-pub fn layout_postprocess(
-    raw: Vec<RawLayoutBox>,
+/// LayoutAnalysisProcess.apply 在基线配置下的路径复刻：
+/// threshold=0.5、nms/unclip/merge 均为 None、quad+qi+rel/roor 齐备。
+pub fn layout_postprocess_v4(
+    raw: LayoutV4Raw,
     labels: &dyn Fn(i32) -> String,
     page_w: i32,
     page_h: i32,
     threshold: f32,
 ) -> Vec<DetBox> {
-    // boxes[:, 2:6] = np.round(...)：ties-even 四舍五入为整数像素。
+    // boxes[:, 2:6] = np.round(...)：ties-even；aabb 由 quad 角点 min/max 得到。
     let mut boxes: Vec<WorkBox> = raw
+        .boxes
         .into_iter()
-        .map(|b| WorkBox {
-            cls_id: b.cls_id,
-            label: labels(b.cls_id),
-            score: b.score,
-            coord: [
-                (b.bbox[0] * page_w as f32).round_ties_even(),
-                (b.bbox[1] * page_h as f32).round_ties_even(),
-                (b.bbox[2] * page_w as f32).round_ties_even(),
-                (b.bbox[3] * page_h as f32).round_ties_even(),
-            ],
-            order: b.reading_order,
+        .map(|b| {
+            let xs = [b.quad[0], b.quad[2], b.quad[4], b.quad[6]];
+            let ys = [b.quad[1], b.quad[3], b.quad[5], b.quad[7]];
+            let coord = [
+                xs.iter().cloned().fold(f32::INFINITY, f32::min).round_ties_even(),
+                ys.iter().cloned().fold(f32::INFINITY, f32::min).round_ties_even(),
+                xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max).round_ties_even(),
+                ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max).round_ties_even(),
+            ];
+            WorkBox {
+                cls_id: b.cls_id,
+                label: labels(b.cls_id),
+                score: b.score,
+                coord,
+                quad: b.quad,
+                qi: b.qi,
+                order: 0,
+            }
         })
         .filter(|b| b.score > threshold && b.cls_id > -1)
         .collect();
@@ -85,101 +75,32 @@ pub fn layout_postprocess(
         return Vec::new();
     }
 
-    // layout_nms：iou_same=0.6, iou_diff=0.98，分数降序贪心。
-    let mut idx: Vec<usize> = (0..boxes.len()).collect();
-    idx.sort_by(|&a, &b| boxes[b].score.partial_cmp(&boxes[a].score).unwrap());
-    let mut selected: Vec<usize> = Vec::new();
-    while !idx.is_empty() {
-        let cur = idx.remove(0);
-        selected.push(cur);
-        idx.retain(|&i| {
-            let thr = if boxes[cur].cls_id == boxes[i].cls_id { 0.6 } else { 0.98 };
-            iou_rect(&boxes[cur].coord, &boxes[i].coord) < thr
-        });
+    // 阅读顺序在阈值过滤后立即计算（重复 qi 共享同一 rank）。
+    let qis: Vec<i32> = boxes.iter().map(|b| b.qi).collect();
+    let ranks = compute_reading_order(&qis, &raw.rel, &raw.roor);
+    for (b, r) in boxes.iter_mut().zip(ranks.iter()) {
+        b.order = *r;
     }
-    boxes = selected.into_iter().map(|i| boxes[i].clone()).collect();
 
-    // 丢弃覆盖近整页的 image 框（除非全部被丢弃）。
+    // 丢弃覆盖近整页的 image 框（面积按 quad 鞋带公式，除非全部被丢弃）。
     if boxes.len() > 1 {
         let area_thres = if page_w > page_h { 0.82f32 } else { 0.93f32 };
         let page_area = (page_w * page_h) as f32;
         let is_large: Vec<bool> = boxes
             .iter()
-            .map(|b| {
-                if b.label != "image" {
-                    return false;
-                }
-                let x1 = b.coord[0].clamp(0.0, page_w as f32);
-                let y1 = b.coord[1].clamp(0.0, page_h as f32);
-                let x2 = b.coord[2].clamp(0.0, page_w as f32);
-                let y2 = b.coord[3].clamp(0.0, page_h as f32);
-                (x2 - x1) * (y2 - y1) > area_thres * page_area
-            })
+            .map(|b| b.label == "image" && quad_area(&b.quad) > area_thres * page_area)
             .collect();
         if !is_large.iter().all(|&x| x) {
             let mut it = is_large.into_iter();
             boxes.retain(|_| !it.next().unwrap_or(false));
         }
     }
-
-    // layout_merge_bboxes_mode 包含过滤（large 类别：丢弃被其他框包含的框）。
-    let formula_label = "formula";
-    let mut keep_mask = vec![true; boxes.len()];
-    let categories: Vec<i32> = {
-        let mut v: Vec<i32> = boxes.iter().map(|b| b.cls_id).collect();
-        v.sort();
-        v.dedup();
-        v
-    };
-    for cat in categories {
-        let mode_large = boxes
-            .iter()
-            .find(|b| b.cls_id == cat)
-            .map(|b| merge_mode_large(&b.label))
-            .unwrap_or(false);
-        if !mode_large {
-            continue;
-        }
-        // check_containment(mode="large", category_index=cat)
-        let mut contained = vec![false; boxes.len()];
-        for i in 0..boxes.len() {
-            for j in 0..boxes.len() {
-                if i == j {
-                    continue;
-                }
-                if boxes[i].label == formula_label && boxes[j].label != formula_label {
-                    continue;
-                }
-                if boxes[j].cls_id != cat {
-                    continue;
-                }
-                if is_contained(&boxes[i].coord, &boxes[j].coord) {
-                    contained[i] = true;
-                }
-            }
-        }
-        for i in 0..boxes.len() {
-            keep_mask[i] &= !contained[i];
-        }
-    }
-    let mut it = keep_mask.into_iter();
-    boxes.retain(|_| it.next().unwrap_or(false));
     if boxes.is_empty() {
         return Vec::new();
     }
 
-    // 按几何阅读顺序（XY-cut）排序：V3 的 GlobalPointer 顺序在多栏页面会跨栏跳转。
-    geometric_reading_order(&mut boxes);
-
-    // unclip_boxes，ratio=(1.0, 1.0)：恒等，但保持公式完整。
-    for b in boxes.iter_mut() {
-        let (x1, y1, x2, y2) = (b.coord[0], b.coord[1], b.coord[2], b.coord[3]);
-        let w = x2 - x1;
-        let h = y2 - y1;
-        let cx = x1 + w / 2.0;
-        let cy = y1 + h / 2.0;
-        b.coord = [cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0];
-    }
+    // 按阅读顺序排序（np.argsort；Rust 稳定排序在重复 qi 并列时保持输入次序）。
+    boxes.sort_by(|a, b| a.order.cmp(&b.order));
 
     // restructured_boxes：钳制到图像内并丢弃退化框。
     let mut out: Vec<DetBox> = Vec::new();
@@ -197,6 +118,7 @@ pub fn layout_postprocess(
             score: b.score,
             coordinate: [xmin, ymin, xmax, ymax],
             order: 0,
+            quad: Some(b.quad),
         });
     }
 
@@ -213,13 +135,392 @@ pub fn layout_postprocess(
     out
 }
 
-fn is_contained(box1: &[f32; 4], box2: &[f32; 4]) -> bool {
-    let area1 = (box1[2] - box1[0]) * (box1[3] - box1[1]);
-    let iw = (box1[2].min(box2[2]) - box1[0].max(box2[0])).max(0.0);
-    let ih = (box1[3].min(box2[3]) - box1[1].max(box2[1])).max(0.0);
-    let inter = iw * ih;
-    let iou = if area1 > 0.0 { inter / area1 } else { 0.0 };
-    iou >= 0.9
+fn stable_sigmoid(x: f32) -> f32 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x.abs()).exp())
+    } else {
+        let e = (-x.abs()).exp();
+        e / (1.0 + e)
+    }
+}
+
+fn find_cycle(n: usize, edges: &[(usize, usize, f32)]) -> Option<Vec<usize>> {
+    let mut graph: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(i, j, _) in edges {
+        graph[i].push(j);
+    }
+    fn dfs(
+        vertex: usize,
+        graph: &[Vec<usize>],
+        visited: &mut [bool],
+        rec_stack: &mut [bool],
+        path: &mut Vec<usize>,
+    ) -> Option<Vec<usize>> {
+        visited[vertex] = true;
+        rec_stack[vertex] = true;
+        path.push(vertex);
+        for &neighbor in &graph[vertex] {
+            if !visited[neighbor] {
+                if let Some(cycle) = dfs(neighbor, graph, visited, rec_stack, path) {
+                    return Some(cycle);
+                }
+            } else if rec_stack[neighbor] {
+                let start = path.iter().position(|&v| v == neighbor).unwrap();
+                return Some(path[start..].to_vec());
+            }
+        }
+        path.pop();
+        rec_stack[vertex] = false;
+        None
+    }
+    let mut visited = vec![false; n];
+    let mut rec_stack = vec![false; n];
+    for node in 0..n {
+        if !visited[node] {
+            let mut path = Vec::new();
+            if let Some(cycle) = dfs(node, &graph, &mut visited, &mut rec_stack, &mut path) {
+                return Some(cycle);
+            }
+        }
+    }
+    None
+}
+
+fn remove_cycles(n: usize, edges: &[(usize, usize, f32)]) -> Vec<(usize, usize)> {
+    let mut edges: Vec<(usize, usize, f32)> = edges.to_vec();
+    loop {
+        let cycle = match find_cycle(n, &edges) {
+            Some(c) => c,
+            None => break,
+        };
+        let mut min_edge: Option<(usize, usize)> = None;
+        let mut min_conf = 1e8f32;
+        for k in 0..cycle.len() {
+            let i = cycle[k];
+            let j = cycle[(k + 1) % cycle.len()];
+            if let Some(e) = edges.iter().find(|&&(a, b, _)| a == i && b == j) {
+                if e.2 < min_conf {
+                    min_edge = Some((i, j));
+                    min_conf = e.2;
+                }
+            }
+        }
+        if let Some((i, j)) = min_edge {
+            edges.retain(|&(a, b, _)| !(a == i && b == j));
+        }
+    }
+    edges.iter().map(|&(i, j, _)| (i, j)).collect()
+}
+
+fn topological_sort(m: usize, edges: &[(usize, usize)], rel: &[f32]) -> Vec<usize> {
+    let mut in_degree = vec![0usize; m];
+    let mut graph: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for &(i, j) in edges {
+        graph[i].push(j);
+        in_degree[j] += 1;
+    }
+    let mut candidates: Vec<usize> = (0..m).filter(|&i| in_degree[i] == 0).collect();
+    let mut result = Vec::with_capacity(m);
+    while !candidates.is_empty() {
+        let best = if candidates.len() == 1 {
+            candidates[0]
+        } else {
+            let mut best: Option<usize> = None;
+            let mut best_score = -1.0f32;
+            for &c in &candidates {
+                let score: f32 = candidates
+                    .iter()
+                    .filter(|&&o| o != c)
+                    .map(|&o| rel[c * m + o])
+                    .sum();
+                if score > best_score || (score == best_score && (best.is_none() || c < best.unwrap())) {
+                    best_score = score;
+                    best = Some(c);
+                }
+            }
+            best.unwrap()
+        };
+        candidates.retain(|&c| c != best);
+        result.push(best);
+        for &neighbor in &graph[best].clone() {
+            in_degree[neighbor] -= 1;
+            if in_degree[neighbor] == 0 {
+                candidates.push(neighbor);
+            }
+        }
+    }
+    result
+}
+
+fn find_connected_components(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    for &(i, j) in edges {
+        let ra = find(&mut parent, i);
+        let rb = find(&mut parent, j);
+        if ra != rb {
+            parent[ra] = rb;
+        }
+    }
+    let mut roots: Vec<usize> = Vec::new();
+    let mut comps: Vec<Vec<usize>> = Vec::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        match roots.iter().position(|&x| x == r) {
+            Some(pos) => comps[pos].push(i),
+            None => {
+                roots.push(r);
+                comps.push(vec![i]);
+            }
+        }
+    }
+    comps
+}
+
+fn order_single_image(roor: &[f32], rel: &[f32], n: usize) -> Vec<i32> {
+    // Step 1: 候选边（行主序插入）。
+    let mut edges: Vec<(usize, usize, f32)> = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            if i != j && roor[i * n + j] > 0.0 {
+                edges.push((i, j, roor[i * n + j]));
+            }
+        }
+    }
+    // Step 2: 贪心去环。
+    let dag_edges = remove_cycles(n, &edges);
+    // Step 3: 连通分量。
+    let components = find_connected_components(n, &dag_edges);
+    // Step 4: rel 稳定 sigmoid 与节点投票（列和）。
+    let mut rel_scores: Vec<f32> = rel.iter().map(|&v| stable_sigmoid(v)).collect();
+    for i in 0..n {
+        rel_scores[i * n + i] = 0.0;
+    }
+    let mut node_votes = vec![0f32; n];
+    for i in 0..n {
+        for j in 0..n {
+            node_votes[j] += rel_scores[i * n + j];
+        }
+    }
+    // Step 5: 分量内拓扑排序。
+    let mut comp_sequences: Vec<Vec<usize>> = Vec::with_capacity(components.len());
+    for comp in &components {
+        if comp.len() == 1 {
+            comp_sequences.push(comp.clone());
+            continue;
+        }
+        let mut sorted_comp = comp.clone();
+        sorted_comp.sort();
+        let m = sorted_comp.len();
+        let comp_set: std::collections::HashSet<usize> = comp.iter().cloned().collect();
+        let mapped_edges: Vec<(usize, usize)> = dag_edges
+            .iter()
+            .filter(|&&(u, v)| comp_set.contains(&u) && comp_set.contains(&v))
+            .map(|&(u, v)| {
+                (
+                    sorted_comp.iter().position(|&x| x == u).unwrap(),
+                    sorted_comp.iter().position(|&x| x == v).unwrap(),
+                )
+            })
+            .collect();
+        let mut local_rel = vec![0f32; m * m];
+        for (ai, &a) in sorted_comp.iter().enumerate() {
+            for (bi, &b) in sorted_comp.iter().enumerate() {
+                local_rel[ai * m + bi] = rel_scores[a * n + b];
+            }
+        }
+        let local_order = topological_sort(m, &mapped_edges, &local_rel);
+        comp_sequences.push(
+            local_order
+                .iter()
+                .map(|&idx| sorted_comp[idx])
+                .collect::<Vec<usize>>(),
+        );
+    }
+    // Step 6: 按平均投票排序分量（稳定排序）。
+    let mut comp_avg: Vec<(f32, usize)> = components
+        .iter()
+        .enumerate()
+        .map(|(ci, comp)| {
+            let avg: f32 =
+                comp.iter().map(|&node| node_votes[node]).sum::<f32>() / comp.len() as f32;
+            (avg, ci)
+        })
+        .collect();
+    comp_avg.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    // Step 7: 位置索引。
+    let mut pos = vec![0i32; n];
+    let mut rank = 0i32;
+    for &(_, ci) in &comp_avg {
+        for &node in &comp_sequences[ci] {
+            pos[node] = rank;
+            rank += 1;
+        }
+    }
+    pos
+}
+
+/// compute_reading_order：重复 qi 共享 rank，返回与输入对齐的 0-based 秩。
+pub fn compute_reading_order(qis: &[i32], rel: &[f32], roor: &[f32]) -> Vec<i32> {
+    let k = qis.len();
+    if k <= 1 {
+        return vec![0; k];
+    }
+    let side = (rel.len() as f64).sqrt() as usize;
+    let mut uniq: Vec<i32> = qis.to_vec();
+    uniq.sort();
+    uniq.dedup();
+    let u = uniq.len();
+    let mut sub_rel = vec![0f32; u * u];
+    let mut sub_roor = vec![0f32; u * u];
+    for (i, &a) in uniq.iter().enumerate() {
+        for (j, &b) in uniq.iter().enumerate() {
+            sub_rel[i * u + j] = rel[a as usize * side + b as usize];
+            sub_roor[i * u + j] = roor[a as usize * side + b as usize];
+        }
+    }
+    let sub_pos = order_single_image(&sub_roor, &sub_rel, u);
+    qis.iter()
+        .map(|q| {
+            let idx = uniq.iter().position(|&x| x == *q).unwrap();
+            sub_pos[idx]
+        })
+        .collect()
+}
+
+fn quad_area(quad: &[f32; 8]) -> f32 {
+    let mut area = 0.0f32;
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        area += quad[2 * i] * quad[2 * j + 1] - quad[2 * j] * quad[2 * i + 1];
+    }
+    area.abs() / 2.0
+}
+
+fn seg_intersect(
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    p4: (f32, f32),
+) -> Option<(f32, f32)> {
+    let d = (p2.0 - p1.0) * (p4.1 - p3.1) - (p2.1 - p1.1) * (p4.0 - p3.0);
+    if d == 0.0 {
+        return None;
+    }
+    let t = ((p3.0 - p1.0) * (p4.1 - p3.1) - (p3.1 - p1.1) * (p4.0 - p3.0)) / d;
+    let u = ((p3.0 - p1.0) * (p2.1 - p1.1) - (p3.1 - p1.1) * (p2.0 - p1.0)) / d;
+    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+        Some((p1.0 + t * (p2.0 - p1.0), p1.1 + t * (p2.1 - p1.1)))
+    } else {
+        None
+    }
+}
+
+/// shapely make_valid(Polygon) 后面积的近似：简单多边形用鞋带公式，
+/// 自交四边形按交点拆成两个三角形求面积和。
+fn repaired_polygon_area(quad: &[f32; 8]) -> f32 {
+    let p: Vec<(f32, f32)> = (0..4).map(|i| (quad[2 * i], quad[2 * i + 1])).collect();
+    if let Some(x) = seg_intersect(p[0], p[1], p[2], p[3]) {
+        let tri = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| {
+            ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).abs() / 2.0
+        };
+        return tri(x, p[1], p[2]) + tri(x, p[3], p[0]);
+    }
+    if let Some(x) = seg_intersect(p[1], p[2], p[3], p[0]) {
+        let tri = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| {
+            ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).abs() / 2.0
+        };
+        return tri(p[0], p[1], x) + tri(x, p[2], p[3]);
+    }
+    quad_area(quad)
+}
+
+fn polygon_area2(pts: &[(f32, f32)]) -> f32 {
+    let mut area = 0.0f32;
+    for i in 0..pts.len() {
+        let j = (i + 1) % pts.len();
+        area += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1;
+    }
+    area
+}
+
+/// Sutherland-Hodgman：subject 按 clip 四边形的四条半平面裁剪后求面积。
+fn clipped_intersection_area(subject: &[(f32, f32)], clip: &[(f32, f32)]) -> f32 {
+    let orient = polygon_area2(clip).signum();
+    if orient == 0.0 {
+        return 0.0;
+    }
+    let mut poly: Vec<(f32, f32)> = subject.to_vec();
+    for e in 0..4 {
+        if poly.is_empty() {
+            break;
+        }
+        let a = clip[e];
+        let b = clip[(e + 1) % 4];
+        let edge = (b.0 - a.0, b.1 - a.1);
+        let inside = |p: (f32, f32)| {
+            (edge.0 * (p.1 - a.1) - edge.1 * (p.0 - a.0)) * orient >= 0.0
+        };
+        let cross_pt = |p: (f32, f32), q: (f32, f32)| -> (f32, f32) {
+            let d1 = edge.0 * (p.1 - a.1) - edge.1 * (p.0 - a.0);
+            let d2 = edge.0 * (q.1 - a.1) - edge.1 * (q.0 - a.0);
+            let t = d1 / (d1 - d2);
+            (p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1))
+        };
+        let mut next: Vec<(f32, f32)> = Vec::new();
+        for i in 0..poly.len() {
+            let cur = poly[i];
+            let prev = poly[(i + poly.len() - 1) % poly.len()];
+            let cur_in = inside(cur);
+            let prev_in = inside(prev);
+            if cur_in {
+                if !prev_in {
+                    next.push(cross_pt(prev, cur));
+                }
+                next.push(cur);
+            } else if prev_in {
+                next.push(cross_pt(prev, cur));
+            }
+        }
+        poly = next;
+    }
+    polygon_area2(&poly).abs() / 2.0
+}
+
+fn quad_intersection_area(qa: &[f32; 8], qb: &[f32; 8]) -> f32 {
+    let pa: Vec<(f32, f32)> = (0..4).map(|i| (qa[2 * i], qa[2 * i + 1])).collect();
+    let pb: Vec<(f32, f32)> = (0..4).map(|i| (qb[2 * i], qb[2 * i + 1])).collect();
+    let (min_a, max_a) = (
+        (pa.iter().map(|p| p.0).fold(f32::INFINITY, f32::min), pa.iter().map(|p| p.1).fold(f32::INFINITY, f32::min)),
+        (pa.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max), pa.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max)),
+    );
+    let (min_b, max_b) = (
+        (pb.iter().map(|p| p.0).fold(f32::INFINITY, f32::min), pb.iter().map(|p| p.1).fold(f32::INFINITY, f32::min)),
+        (pb.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max), pb.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max)),
+    );
+    if max_a.0 <= min_b.0 || max_b.0 <= min_a.0 || max_a.1 <= min_b.1 || max_b.1 <= min_a.1 {
+        return 0.0;
+    }
+    // 自交四边形按交点拆为两个三角形分别裁剪求和。
+    let subject_tris: Vec<Vec<(f32, f32)>> =
+        if let Some(x) = seg_intersect(pa[0], pa[1], pa[2], pa[3]) {
+            vec![vec![x, pa[1], pa[2]], vec![x, pa[3], pa[0]]]
+        } else if let Some(x) = seg_intersect(pa[1], pa[2], pa[3], pa[0]) {
+            vec![vec![pa[0], pa[1], x], vec![x, pa[2], pa[3]]]
+        } else {
+            vec![pa.clone()]
+        };
+    let mut total = 0.0f32;
+    for tri in &subject_tris {
+        total += clipped_intersection_area(tri, &pb);
+    }
+    total
 }
 
 fn overlap_small(a: &[i32; 4], b: &[i32; 4]) -> f64 {
@@ -236,122 +537,51 @@ fn overlap_small(a: &[i32; 4], b: &[i32; 4]) -> f64 {
     }
 }
 
-/// 几何阅读顺序（XY-cut）：在横向与纵向空白带中选择较宽的一条切分，递归排序。
-/// axis=0 表示竖向切分（按 coord[0]/coord[2]，左右分组），axis=1 表示横向切分。
-fn cut_band(idxs: &[usize], boxes: &[WorkBox], axis: usize) -> Option<(f32, f32)> {
-    let lo = axis;
-    let hi = axis + 2;
-    let mut edges: Vec<f32> = Vec::with_capacity(idxs.len() * 2);
-    for &i in idxs {
-        edges.push(boxes[i].coord[lo]);
-        edges.push(boxes[i].coord[hi]);
-    }
-    edges.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    edges.dedup();
-    let mut best: Option<(f32, f32)> = None;
-    for w in edges.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        if b - a <= 0.0 {
-            continue;
-        }
-        let mid = (a + b) / 2.0;
-        let mut left_count = 0usize;
-        let mut crosses = false;
-        for &i in idxs {
-            let (x0, x1) = (boxes[i].coord[lo], boxes[i].coord[hi]);
-            if x0 < mid && mid < x1 {
-                crosses = true;
-                break;
-            }
-            if x1 <= mid {
-                left_count += 1;
-            }
-        }
-        if crosses || left_count == 0 || left_count == idxs.len() {
-            continue;
-        }
-        let width = b - a;
-        if best.map_or(true, |(_, bw)| width > bw) {
-            best = Some((mid, width));
-        }
-    }
-    best
-}
-
-fn xy_sort(idxs: Vec<usize>, boxes: &[WorkBox]) -> Vec<usize> {
-    if idxs.len() <= 1 {
-        return idxs;
-    }
-    let v = cut_band(&idxs, boxes, 0);
-    let h = cut_band(&idxs, boxes, 1);
-    // 竖向切分优先：页面以分栏结构为主，横向行距带容易切碎分栏顺序。
-    let chosen: Option<(usize, f32)> = match (v, h) {
-        (Some((mv, _)), _) => Some((0, mv)),
-        (None, Some((mh, _))) => Some((1, mh)),
-        (None, None) => None,
-    };
-    match chosen {
-        None => {
-            let mut v = idxs;
-            v.sort_by(|&a, &b| {
-                boxes[a]
-                    .coord[1]
-                    .partial_cmp(&boxes[b].coord[1])
-                    .unwrap()
-                    .then(
-                        boxes[a]
-                            .coord[0]
-                            .partial_cmp(&boxes[b].coord[0])
-                            .unwrap(),
-                    )
-                    .then(a.cmp(&b))
-            });
-            v
-        }
-        Some((axis, mid)) => {
-            let lo = axis;
-            let (mut left, mut right): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
-            for i in idxs {
-                if boxes[i].coord[lo] >= mid {
-                    right.push(i);
-                } else {
-                    left.push(i);
-                }
-            }
-            let mut out = xy_sort(left, boxes);
-            out.extend(xy_sort(right, boxes));
-            out
-        }
-    }
-}
-
-fn geometric_reading_order(boxes: &mut Vec<WorkBox>) {
-    if boxes.len() <= 1 {
-        return;
-    }
-    let idxs: Vec<usize> = (0..boxes.len()).collect();
-    let order = xy_sort(idxs, boxes);
-    let old = boxes.clone();
-    for (dst, &src) in order.iter().enumerate() {
-        boxes[dst] = old[src].clone();
-        boxes[dst].order = dst as i32;
-    }
-}
-
-/// filter_boxes（layout_analysis/processors.py）的矩形路径复刻。
+/// filter_boxes（layout_analysis/processors.py）：全部框带 quad 时走四边形重叠分支。
 pub fn filter_boxes(src: &[DetBox]) -> Vec<DetBox> {
     let boxes: Vec<DetBox> = src
         .iter()
         .filter(|b| b.label != "reference")
         .cloned()
         .collect();
-    let areas: Vec<f64> = boxes
-        .iter()
-        .map(|b| {
-            ((b.coordinate[2] - b.coordinate[0]) * (b.coordinate[3] - b.coordinate[1]))
-                .unsigned_abs() as f64
-        })
-        .collect();
+    let use_quad = !boxes.is_empty() && boxes.iter().all(|b| b.quad.is_some());
+    let polygon_areas: Vec<f32> = if use_quad {
+        boxes
+            .iter()
+            .map(|b| repaired_polygon_area(b.quad.as_ref().unwrap()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let areas: Vec<f32> = if use_quad {
+        boxes
+            .iter()
+            .map(|b| quad_area(b.quad.as_ref().unwrap()))
+            .collect()
+    } else {
+        boxes
+            .iter()
+            .map(|b| {
+                ((b.coordinate[2] - b.coordinate[0]) * (b.coordinate[3] - b.coordinate[1]))
+                    .unsigned_abs() as f32
+            })
+            .collect()
+    };
+    let overlap_ratio = |i: usize, j: usize| -> f32 {
+        if use_quad {
+            let small = polygon_areas[i].min(polygon_areas[j]);
+            if small <= 0.0 {
+                0.0
+            } else {
+                quad_intersection_area(
+                    boxes[i].quad.as_ref().unwrap(),
+                    boxes[j].quad.as_ref().unwrap(),
+                ) / small
+            }
+        } else {
+            overlap_small(&boxes[i].coordinate, &boxes[j].coordinate) as f32
+        }
+    };
     let mut dropped = vec![false; boxes.len()];
     for i in 0..boxes.len() {
         let w = boxes[i].coordinate[2] - boxes[i].coordinate[0];
@@ -363,7 +593,7 @@ pub fn filter_boxes(src: &[DetBox]) -> Vec<DetBox> {
             if dropped[i] || dropped[j] {
                 continue;
             }
-            let overlap = overlap_small(&boxes[i].coordinate, &boxes[j].coordinate);
+            let overlap = overlap_ratio(i, j);
             if boxes[i].label == "inline_formula" || boxes[j].label == "inline_formula" {
                 if overlap > 0.5 {
                     if boxes[i].label == "inline_formula" {
@@ -379,10 +609,11 @@ pub fn filter_boxes(src: &[DetBox]) -> Vec<DetBox> {
                 let li = boxes[i].label.as_str();
                 let lj = boxes[j].label.as_str();
                 let special = ["image", "table", "seal", "chart"];
-                if (special.contains(&li) || special.contains(&lj)) && li != lj {
-                    if lj != "table" && li != "table"
-                        || (special.contains(&li) && special.contains(&lj))
-                    {
+                let labels_special = special.contains(&li) || special.contains(&lj);
+                let labels = [li, lj];
+                if labels_special && li != lj {
+                    let subset_special = labels.iter().all(|l| special.contains(l));
+                    if !labels.contains(&"table") || subset_special {
                         continue;
                     }
                 }

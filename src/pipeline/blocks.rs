@@ -80,14 +80,75 @@ pub fn gather_imgs(page: &DynamicImage, boxes: &[DetBox]) -> Vec<DocImage> {
     out
 }
 
+/// quad 模式裁剪：多边形外像素涂白（基线 CropByBoxes 的 fillPoly 路径）。
+/// 多边形点先截断为整数并减去裁剪原点；像素中心在多边形内判定保留。
+fn white_out_outside_quad(img: &mut DynamicImage, quad: &[f32; 8], origin_x: i32, origin_y: i32) {
+    let pts: Vec<(f32, f32)> = (0..4)
+        .map(|i| {
+            (
+                quad[2 * i] as i32 as f32 - origin_x as f32,
+                quad[2 * i + 1] as i32 as f32 - origin_y as f32,
+            )
+        })
+        .collect();
+    let point_in = |px: f32, py: f32| -> bool {
+        let mut inside = false;
+        for e in 0..4 {
+            let (x1, y1) = pts[e];
+            let (x2, y2) = pts[(e + 1) % 4];
+            if (y1 > py) != (y2 > py) && px < (x2 - x1) * (py - y1) / (y2 - y1) + x1 {
+                inside = !inside;
+            }
+        }
+        inside
+    };
+    let (w, h) = (img.width(), img.height());
+    let rgb = img.as_mut_rgb8();
+    match rgb {
+        Some(buf) => {
+            for y in 0..h {
+                for x in 0..w {
+                    if !point_in(x as f32 + 0.5, y as f32 + 0.5) {
+                        *buf.get_pixel_mut(x, y) = Rgb([255, 255, 255]);
+                    }
+                }
+            }
+        }
+        None => {
+            let converted = img.to_rgb8();
+            let mut buf = converted;
+            for y in 0..h {
+                for x in 0..w {
+                    if !point_in(x as f32 + 0.5, y as f32 + 0.5) {
+                        *buf.get_pixel_mut(x, y) = Rgb([255, 255, 255]);
+                    }
+                }
+            }
+            *img = DynamicImage::ImageRgb8(buf);
+        }
+    }
+}
+
 pub fn crop_by_boxes(page: &DynamicImage, boxes: &[DetBox]) -> Vec<PageBlock> {
     boxes
         .iter()
-        .map(|b| PageBlock {
-            label: b.label.clone(),
-            bbox: b.coordinate,
-            img: crop_region(page, b.coordinate[0], b.coordinate[1], b.coordinate[2], b.coordinate[3]),
-            group_id: None,
+        .map(|b| {
+            let mut img = crop_region(
+                page,
+                b.coordinate[0],
+                b.coordinate[1],
+                b.coordinate[2],
+                b.coordinate[3],
+            );
+            if let (Some(im), Some(quad)) = (img.as_mut(), b.quad) {
+                white_out_outside_quad(im, &quad, b.coordinate[0], b.coordinate[1]);
+            }
+            PageBlock {
+                label: b.label.clone(),
+                bbox: b.coordinate,
+                img,
+                group_id: None,
+            }
         })
         .collect()
 }
@@ -189,68 +250,6 @@ fn get_alignment(block_bbox: &[i32; 4], prev_bbox: &[i32; 4]) -> &'static str {
 }
 
 /// merge_blocks（无 page_correction 路径）。
-/// 文本段落重建：阅读顺序内相邻 text 行块按行距与水平重叠合并为段落。
-/// 官方版式模型直接输出段落级框，行级输出需要重新合并才能与官方粒度一致。
-pub fn merge_text_paragraphs(blocks: Vec<PageBlock>, page: &DynamicImage) -> Vec<PageBlock> {
-    const MAX_UNION_HEIGHT: i32 = 1500;
-    let mut out: Vec<PageBlock> = Vec::with_capacity(blocks.len());
-    let mut it = blocks.into_iter().peekable();
-    while let Some(block) = it.next() {
-        if block.label != "text" {
-            out.push(block);
-            continue;
-        }
-        let mut group_bbox = block.bbox;
-        let mut last_bbox = block.bbox;
-        let mut group_first = block;
-        let mut merged_any = false;
-        while let Some(next) = it.peek() {
-            if next.label != "text" {
-                break;
-            }
-            let b = next.bbox;
-            let gap = b[1] - last_bbox[3];
-            let last_h = last_bbox[3] - last_bbox[1];
-            let next_h = b[3] - b[1];
-            let ref_h = last_h.max(next_h);
-            let overlap_x = group_bbox[2].min(b[2]) - group_bbox[0].max(b[0]);
-            let min_w = (group_bbox[2] - group_bbox[0]).min(b[2] - b[0]);
-            let union_h = b[3].max(group_bbox[3]) - group_bbox[1];
-            if (gap as f64) < 0.6 * ref_h as f64
-                && gap >= -(0.2 * ref_h as f64) as i32
-                && overlap_x as f64 > 0.3 * min_w as f64
-                && union_h <= MAX_UNION_HEIGHT
-            {
-                group_bbox = [
-                    group_bbox[0].min(b[0]),
-                    group_bbox[1].min(b[1]),
-                    group_bbox[2].max(b[2]),
-                    group_bbox[3].max(b[3]),
-                ];
-                last_bbox = b;
-                merged_any = true;
-                it.next();
-            } else {
-                break;
-            }
-        }
-        if merged_any {
-            let (pw, ph) = (page.width() as i32, page.height() as i32);
-            let x0 = group_bbox[0].clamp(0, pw).max(0) as u32;
-            let y0 = group_bbox[1].clamp(0, ph).max(0) as u32;
-            let x1 = group_bbox[2].clamp(0, pw) as u32;
-            let y1 = group_bbox[3].clamp(0, ph) as u32;
-            group_first.bbox = [x0 as i32, y0 as i32, x1 as i32, y1 as i32];
-            group_first.img = Some(DynamicImage::ImageRgba8(
-                image::imageops::crop_imm(page, x0, y0, x1 - x0, y1 - y0).to_image(),
-            ));
-            group_first.group_id = None;
-        }
-        out.push(group_first);
-    }
-    out
-}
-
 pub fn merge_blocks(blocks: Vec<PageBlock>, non_merge_labels: &[&str]) -> Vec<PageBlock> {
     let is_non_merge = |label: &str| non_merge_labels.contains(&label);
 
