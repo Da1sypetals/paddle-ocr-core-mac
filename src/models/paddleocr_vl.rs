@@ -329,6 +329,41 @@ impl VisionAttention {
         let output = if unbatched { output.squeeze_axes(&[0])? } else { output };
         self.out_proj.forward(&output)
     }
+
+    pub fn call_batched(
+        &mut self,
+        x: &Array,
+        rotary_pos_emb: &Array,
+        mask: Option<&Array>,
+    ) -> MResult<Array> {
+        let batch_size = x.shape()[0];
+        let seq_length = x.shape()[1];
+        let qkv = self
+            .qkv
+            .forward(x)?
+            .reshape(&[batch_size, seq_length, 3, self.num_heads, -1])?
+            .transpose_axes(&[2, 0, 1, 3, 4])?;
+        let q = qkv.index(0);
+        let k = qkv.index(1);
+        let v = qkv.index(2);
+        let q = apply_rotary_pos_emb_vision_batched(&q, rotary_pos_emb)?;
+        let k = apply_rotary_pos_emb_vision_batched(&k, rotary_pos_emb)?;
+        let q = q.transpose_axes(&[0, 2, 1, 3])?;
+        let k = k.transpose_axes(&[0, 2, 1, 3])?;
+        let v = v.transpose_axes(&[0, 2, 1, 3])?;
+        let output = mlx_rs::fast::scaled_dot_product_attention(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            mask.map(ScaledDotProductAttentionMask::Array),
+            None::<&Array>,
+        )?;
+        let output = output
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[batch_size, seq_length, -1])?;
+        self.out_proj.forward(&output)
+    }
 }
 
 fn apply_rotary_pos_emb_vision(tensor: &Array, freqs: &Array) -> MResult<Array> {
@@ -340,6 +375,28 @@ fn apply_rotary_pos_emb_vision(tensor: &Array, freqs: &Array) -> MResult<Array> 
         .multiply(&cos)?
         .add(&rotated.multiply(&sin)?)?
         .as_dtype(orig_dtype)
+}
+
+fn apply_rotary_pos_emb_vision_batched(tensor: &Array, freqs: &Array) -> MResult<Array> {
+    let orig_dtype = tensor.dtype();
+    let cos = ops::tile(&freqs.cos()?.expand_dims(2)?, &[1, 1, 1, 2])?;
+    let sin = ops::tile(&freqs.sin()?.expand_dims(2)?, &[1, 1, 1, 2])?;
+    let rotated = rotate_half(tensor)?;
+    tensor
+        .multiply(&cos)?
+        .add(&rotated.multiply(&sin)?)?
+        .as_dtype(orig_dtype)
+}
+
+fn pad_axis(x: &Array, axis: i32, target: i32) -> MResult<Array> {
+    let cur = x.shape()[axis as usize];
+    if cur >= target {
+        return Ok(x.clone());
+    }
+    let mut shape = x.shape().to_vec();
+    shape[axis as usize] = target - cur;
+    let zeros = ops::zeros_dtype(&shape, x.dtype())?;
+    ops::concatenate_axis(&[x.clone(), zeros], axis)
 }
 
 /// 精确 GELU（erf）：以 f32 计算后转回输入精度。
@@ -522,6 +579,62 @@ impl VisionModel {
         print_stats(&format!("vision.projector[{debug_index}]"), &output);
         Ok(output)
     }
+
+    pub fn call_batched(&mut self, items: &[(Array, i32, i32)]) -> MResult<Vec<Array>> {
+        let batch_size = items.len() as i32;
+        let n_max = items.iter().map(|(_, h, w)| h * w).max().unwrap_or(0);
+        let mut patch_parts: Vec<Array> = Vec::with_capacity(items.len());
+        for (patches, _, _) in items {
+            patch_parts.push(pad_axis(patches, 1, n_max)?);
+        }
+        let stacked = ops::concatenate_axis(&patch_parts, 0)?;
+        let mut hidden = self.embeddings.patch_embed(&stacked)?;
+        let mut pos_parts: Vec<Array> = Vec::with_capacity(items.len());
+        let mut freqs_parts: Vec<Array> = Vec::with_capacity(items.len());
+        for (_, h, w) in items {
+            let pos = self.embeddings.interpolate_pos_encoding(*h, *w)?;
+            pos_parts.push(pad_axis(&pos, 0, n_max)?.expand_dims(0)?);
+            let grid_thw = Array::from_slice::<i32>(&[1, *h, *w], &[1, 3]);
+            let freqs = self.rotary_freqs(&grid_thw)?;
+            freqs_parts.push(pad_axis(&freqs, 0, n_max)?.expand_dims(0)?);
+        }
+        let pos_stack = ops::concatenate_axis(&pos_parts, 0)?;
+        hidden = hidden.add(&pos_stack)?;
+        let freqs_stack = ops::concatenate_axis(&freqs_parts, 0)?;
+        let uniform = items.iter().all(|(_, h, w)| h * w == n_max);
+        let mask_arr;
+        let mask: Option<&Array> = if uniform {
+            None
+        } else {
+            let mask_dtype = self.embeddings.patch_embedding.weight.as_ref().dtype();
+            let mut mask_data = vec![0.0f32; (batch_size * n_max) as usize];
+            for (bi, (_, h, w)) in items.iter().enumerate() {
+                for j in (h * w) as usize..n_max as usize {
+                    mask_data[bi * n_max as usize + j] = -10000.0;
+                }
+            }
+            mask_arr =
+                Array::from_slice::<f32>(&mask_data, &[batch_size, 1, 1, n_max]).as_dtype(mask_dtype)?;
+            Some(&mask_arr)
+        };
+        for layer in self.layers.iter_mut() {
+            let normed = layer.layer_norm1.forward(&hidden)?;
+            let attn_out = layer.self_attn.call_batched(&normed, &freqs_stack, mask)?;
+            hidden = hidden.add(&attn_out)?;
+            let normed = layer.layer_norm2.forward(&hidden)?;
+            let mlp_out = layer.mlp.call(&normed)?;
+            hidden = hidden.add(&mlp_out)?;
+        }
+        let hidden = self.post_layernorm.forward(&hidden)?;
+        let mut outputs: Vec<Array> = Vec::with_capacity(items.len());
+        for (bi, (_, h, w)) in items.iter().enumerate() {
+            let n_i = h * w;
+            let rows = hidden.index((bi as i32, 0..n_i));
+            let grid_thw = Array::from_slice::<i32>(&[1, *h, *w], &[1, 3]);
+            outputs.push(self.projector.call(&rows, &grid_thw)?);
+        }
+        Ok(outputs)
+    }
 }
 
 fn exps_inv_freq(half_dim: i32) -> MResult<Array> {
@@ -600,6 +713,24 @@ impl KvEntry {
         self.values = Some(buf_v);
         Ok((fetched_keys, fetched_values))
     }
+}
+
+pub struct BatchedKv {
+    pub keys: Array,
+    pub values: Array,
+}
+
+pub struct PrefillState {
+    pub caches: Vec<Option<KvEntry>>,
+    pub decode_cos_sin: Option<(Array, Array)>,
+    pub first_token: Array,
+}
+
+pub struct PreppedEntry {
+    pub processed: ProcessedImage,
+    pub input_ids_vec: Vec<i32>,
+    pub seq_len: i32,
+    pub grid_thw: Array,
 }
 
 fn mrope_cos_sin(
@@ -899,20 +1030,15 @@ impl PaddleOcrVlModel {
         self.language_model.lm_head.forward(&h)
     }
 
-    pub fn generate(
-        &mut self,
+    fn preprocess_item(
         image: &DynamicImage,
         prompt_text: &str,
-        max_tokens: usize,
         min_pixels: i32,
         max_pixels: i32,
         config: &ModelConfig,
         tokenizer: &tokenizers::Tokenizer,
-        skip_special_tokens: bool,
-    ) -> Result<String> {
-        let timing_start = std::time::Instant::now();
+    ) -> Result<PreppedEntry> {
         let processed = preprocess_image(image, min_pixels, max_pixels, &config.vision_config);
-        debug_assert!(debug_stats_enabled() || true);
         let grid_thw = Array::from_slice::<i32>(
             &[1, processed.grid_h, processed.grid_w],
             &[1, 3],
@@ -932,17 +1058,65 @@ impl PaddleOcrVlModel {
             .map(|id| *id as i32)
             .collect();
         let seq_len = input_ids_vec.len() as i32;
-        let input_ids = Array::from_slice::<i32>(&input_ids_vec, &[1, seq_len]);
+        tracing::debug!(
+            "grid {}x{} patches={} seq={}",
+            processed.grid_h,
+            processed.grid_w,
+            processed.grid_h * processed.grid_w,
+            seq_len
+        );
+        Ok(PreppedEntry {
+            processed,
+            input_ids_vec,
+            seq_len,
+            grid_thw,
+        })
+    }
 
+    fn prefill_entry(
+        &mut self,
+        image: &DynamicImage,
+        prompt_text: &str,
+        max_tokens: usize,
+        min_pixels: i32,
+        max_pixels: i32,
+        config: &ModelConfig,
+        tokenizer: &tokenizers::Tokenizer,
+    ) -> Result<PrefillState> {
+        let timing_start = std::time::Instant::now();
+        let prepped = Self::preprocess_item(
+            image,
+            prompt_text,
+            min_pixels,
+            max_pixels,
+            config,
+            tokenizer,
+        )?;
         let weight_dtype = self.visual.embeddings.patch_embedding.weight.as_ref().dtype();
-        let pixel_values = processed.patches.as_dtype(weight_dtype)?;
-
+        let pixel_values = prepped.processed.patches.as_dtype(weight_dtype)?;
         let image_features = self
             .visual
-            .call(&pixel_values, &grid_thw, 0)
+            .call(&pixel_values, &prepped.grid_thw, 0)
             .map_err(anyhow::Error::from)?;
         tracing::debug!("vision {}ms", timing_start.elapsed().as_millis());
+        if std::env::var_os("DOCKIT_SYNC_TIMING").is_some() {
+            image_features.eval()?;
+            tracing::debug!("vision_sync {}ms", timing_start.elapsed().as_millis());
+        }
         print_stats("vision.features", &image_features);
+        self.finish_prefill(&prepped, &image_features, max_tokens, config, timing_start)
+    }
+
+    fn finish_prefill(
+        &mut self,
+        prepped: &PreppedEntry,
+        image_features: &Array,
+        max_tokens: usize,
+        config: &ModelConfig,
+        timing_start: std::time::Instant,
+    ) -> Result<PrefillState> {
+        let seq_len = prepped.seq_len;
+        let input_ids = Array::from_slice::<i32>(&prepped.input_ids_vec, &[1, seq_len]);
 
         let inputs_embeds = self
             .language_model
@@ -959,11 +1133,11 @@ impl PaddleOcrVlModel {
         print_stats("lm.inputs_embeds", &merged);
 
         let (position_ids, rope_delta) = rope_index(
-            &input_ids_vec,
+            &prepped.input_ids_vec,
             config.image_token_id,
             config.vision_start_token_id,
-            processed.grid_h / config.vision_config.spatial_merge_size,
-            processed.grid_w / config.vision_config.spatial_merge_size,
+            prepped.processed.grid_h / config.vision_config.spatial_merge_size,
+            prepped.processed.grid_w / config.vision_config.spatial_merge_size,
         )?;
         print_stats("lm.position_ids", &position_ids);
 
@@ -995,12 +1169,14 @@ impl PaddleOcrVlModel {
             0,
         )?;
         tracing::debug!("prefill {}ms", timing_start.elapsed().as_millis());
+        if std::env::var_os("DOCKIT_SYNC_TIMING").is_some() {
+            logits.eval()?;
+            tracing::debug!("prefill_sync {}ms", timing_start.elapsed().as_millis());
+        }
         print_stats("lm.prefill_logits", &logits);
 
-        let mut generated: Vec<u32> = Vec::new();
-        let mut current_token = argmax_last_tensor(&logits)?;
-        let mut pending: Vec<Array> = vec![current_token.clone()];
-        let mut cache_offset = seq_len;
+        let first_token = argmax_last_tensor(&logits)?;
+        let cache_offset = seq_len;
         let decode_cos_sin = if max_tokens > 0 {
             let base = cache_offset + rope_delta;
             let positions: Vec<i32> = (0..max_tokens as i32).map(|t| base + t).collect();
@@ -1020,6 +1196,38 @@ impl PaddleOcrVlModel {
         } else {
             None
         };
+        let _ = cache_offset;
+        Ok(PrefillState {
+            caches,
+            decode_cos_sin,
+            first_token,
+        })
+    }
+
+    pub fn generate(
+        &mut self,
+        image: &DynamicImage,
+        prompt_text: &str,
+        max_tokens: usize,
+        min_pixels: i32,
+        max_pixels: i32,
+        config: &ModelConfig,
+        tokenizer: &tokenizers::Tokenizer,
+        skip_special_tokens: bool,
+    ) -> Result<String> {
+        let timing_start = std::time::Instant::now();
+        let mut state = self.prefill_entry(
+            image,
+            prompt_text,
+            max_tokens,
+            min_pixels,
+            max_pixels,
+            config,
+            tokenizer,
+        )?;
+        let mut generated: Vec<u32> = Vec::new();
+        let mut current_token = state.first_token.clone();
+        let mut pending: Vec<Array> = vec![current_token.clone()];
         for step in 0..max_tokens {
             if step % 16 == 15 || step + 1 == max_tokens {
                 for token_tensor in &pending {
@@ -1047,19 +1255,18 @@ impl PaddleOcrVlModel {
                 .embed_tokens
                 .forward(&current_token)
                 .map_err(anyhow::Error::from)?;
-            let (decode_cos, decode_sin) = decode_cos_sin.as_ref().unwrap();
+            let (decode_cos, decode_sin) = state.decode_cos_sin.as_ref().unwrap();
             let cos1 = decode_cos.index((step as i32..step as i32 + 1, ..));
             let sin1 = decode_sin.index((step as i32..step as i32 + 1, ..));
             let logits1 = self.language_forward(
                 &embeds,
                 &(cos1, sin1),
-                &mut caches,
+                &mut state.caches,
                 false,
                 step + 1,
             )?;
             current_token = argmax_last_tensor(&logits1)?;
             pending.push(current_token.clone());
-            cache_offset += 1;
         }
         tracing::debug!(
             "decode {}ms tokens={}",
@@ -1070,6 +1277,393 @@ impl PaddleOcrVlModel {
             .decode(&generated, skip_special_tokens)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         Ok(text)
+    }
+
+    fn lm_decode_batched(
+        &mut self,
+        embeds: &Array,
+        cos: &Array,
+        sin: &Array,
+        bkv: &mut [BatchedKv],
+        kv_lens: &[i32],
+        maxlen: i32,
+        mask: &Array,
+    ) -> MResult<Array> {
+        let b = embeds.shape()[0];
+        let cos_b = cos.expand_dims(2)?;
+        let sin_b = sin.expand_dims(2)?;
+        let mut h = embeds.clone();
+        for (idx, layer) in self.language_model.model.layers.iter_mut().enumerate() {
+            let normed = layer.input_layernorm.forward(&h)?;
+            let attn = {
+                let attn = &mut layer.self_attn;
+                let q = attn
+                    .q_proj
+                    .forward(&normed)?
+                    .reshape(&[b, 1, attn.n_heads, attn.head_dim])?
+                    .transpose_axes(&[0, 2, 1, 3])?;
+                let k = attn
+                    .k_proj
+                    .forward(&normed)?
+                    .reshape(&[b, 1, attn.n_kv_heads, attn.head_dim])?
+                    .transpose_axes(&[0, 2, 1, 3])?;
+                let v = attn
+                    .v_proj
+                    .forward(&normed)?
+                    .reshape(&[b, 1, attn.n_kv_heads, attn.head_dim])?
+                    .transpose_axes(&[0, 2, 1, 3])?;
+                let q_rot = q
+                    .multiply(&cos_b)?
+                    .add(&rotate_half(&q)?.multiply(&sin_b)?)?;
+                let k_rot = k
+                    .multiply(&cos_b)?
+                    .add(&rotate_half(&k)?.multiply(&sin_b)?)?;
+                {
+                    use mlx_rs::ops::indexing::TryIndexMutOp;
+                    let kv = &mut bkv[idx];
+                    for (wi, &len) in kv_lens.iter().enumerate() {
+                        let row = wi as i32..wi as i32 + 1;
+                        let k1 = k_rot.index((row.clone(), ..));
+                        let v1 = v.index((row.clone(), ..));
+                        let mut bk = kv.keys.clone();
+                        bk.try_index_mut((row.clone(), 0..2, len..len + 1, 0..128), &k1)?;
+                        kv.keys = bk;
+                        let mut bv = kv.values.clone();
+                        bv.try_index_mut((row, 0..2, len..len + 1, 0..128), &v1)?;
+                        kv.values = bv;
+                    }
+                }
+                let ka = bkv[idx].keys.index((0..b, 0..2, 0..maxlen, 0..128));
+                let va = bkv[idx].values.index((0..b, 0..2, 0..maxlen, 0..128));
+                let attn_out = mlx_rs::fast::scaled_dot_product_attention(
+                    &q_rot,
+                    &ka,
+                    &va,
+                    attn.scale,
+                    mask,
+                    None::<&Array>,
+                )?;
+                let reshaped = attn_out
+                    .transpose_axes(&[0, 2, 1, 3])?
+                    .reshape(&[b, 1, -1])?;
+                attn.o_proj.forward(&reshaped)?
+            };
+            h = h.add(&attn)?;
+            let normed = layer.post_attention_layernorm.forward(&h)?;
+            let mlp_out = layer.mlp.call(&normed)?;
+            h = h.add(&mlp_out)?;
+        }
+        let h = self.language_model.model.norm.forward(&h)?;
+        self.language_model.lm_head.forward(&h)
+    }
+
+    pub fn generate_batch(
+        &mut self,
+        items: &[(&DynamicImage, &str, bool)],
+        max_tokens: usize,
+        min_pixels: i32,
+        max_pixels: i32,
+        config: &ModelConfig,
+        tokenizer: &tokenizers::Tokenizer,
+    ) -> Result<Vec<String>> {
+        use mlx_rs::ops::indexing::TryIndexMutOp;
+        let timing_start = std::time::Instant::now();
+        let mut prepped_list: Vec<PreppedEntry> = Vec::with_capacity(items.len());
+        for (image, prompt_text, _) in items {
+            prepped_list.push(Self::preprocess_item(
+                image,
+                prompt_text,
+                min_pixels,
+                max_pixels,
+                config,
+                tokenizer,
+            )?);
+        }
+        let weight_dtype = self.visual.embeddings.patch_embedding.weight.as_ref().dtype();
+        let mut vision_items: Vec<(Array, i32, i32)> = Vec::with_capacity(items.len());
+        for prepped in &prepped_list {
+            vision_items.push((
+                prepped.processed.patches.as_dtype(weight_dtype)?,
+                prepped.processed.grid_h,
+                prepped.processed.grid_w,
+            ));
+        }
+        // 按补丁数量从大到小分组做视觉批处理，限制填充浪费在 1.5 倍以内。
+        let mut order: Vec<usize> = (0..vision_items.len()).collect();
+        order.sort_by_key(|&i| -(vision_items[i].1 * vision_items[i].2));
+        let mut grouped: Vec<Option<Array>> =
+            (0..vision_items.len()).map(|_| None).collect();
+        let mut gi = 0usize;
+        while gi < order.len() {
+            let group_max = vision_items[order[gi]].1 * vision_items[order[gi]].2;
+            let mut group: Vec<usize> = Vec::new();
+            while gi < order.len() && group.len() < 32 {
+                let n = vision_items[order[gi]].1 * vision_items[order[gi]].2;
+                if !group.is_empty() && (n as f64) < (2.0 / 3.0) * group_max as f64 {
+                    break;
+                }
+                group.push(order[gi]);
+                gi += 1;
+            }
+            let group_items: Vec<(Array, i32, i32)> =
+                group.iter().map(|&i| vision_items[i].clone()).collect();
+            let feats = self
+                .visual
+                .call_batched(&group_items)
+                .map_err(anyhow::Error::from)?;
+            for (idx, feat) in group.iter().zip(feats) {
+                grouped[*idx] = Some(feat);
+            }
+        }
+        let features_list: Vec<Array> =
+            grouped.into_iter().map(|f| f.unwrap()).collect();
+        if std::env::var_os("DOCKIT_SYNC_TIMING").is_some() {
+            for f in &features_list {
+                f.eval()?;
+            }
+            tracing::debug!(
+                "vision_batch_sync {}ms items={}",
+                timing_start.elapsed().as_millis(),
+                items.len()
+            );
+        }
+        let mut states: Vec<PrefillState> = Vec::with_capacity(items.len());
+        for (prepped, features) in prepped_list.iter().zip(features_list.iter()) {
+            states.push(self.finish_prefill(
+                prepped,
+                features,
+                max_tokens,
+                config,
+                timing_start,
+            )?);
+        }
+        let n = items.len();
+        let mut generated: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut current: Vec<Array> = states.iter().map(|s| s.first_token.clone()).collect();
+        let mut decode_steps: Vec<usize> = vec![0; n];
+        let mut finished: Vec<bool> = vec![max_tokens == 0; n];
+        let mut active: Vec<usize> = (0..n).filter(|&i| max_tokens > 0).collect();
+        let mut pending: Vec<(Vec<usize>, Array)> = Vec::new();
+        if max_tokens > 0 && n > 0 {
+            let first_stack = ops::concatenate_axis(&current, 0)?;
+            pending.push(((0..n).collect(), first_stack));
+        }
+        // 批量 KV 缓冲（波次制）：bkv 行对应 wave 中的条目，条目完成时按需重建波次。
+        let layer_count = self.language_model.model.layers.len();
+        let mut cap_max: i32 = 0;
+        let mut kv_dtype = Dtype::Bfloat16;
+        let mut wave: Vec<usize> = active.clone();
+        let mut bkv: Vec<BatchedKv> = Vec::new();
+        let mut kv_lens: Vec<i32> = Vec::new();
+        if max_tokens > 0 && n > 0 {
+            cap_max = states
+                .iter()
+                .map(|s| {
+                    s.caches[0]
+                        .as_ref()
+                        .map(|e| e.capacity)
+                        .unwrap_or(0)
+                })
+                .max()
+                .unwrap_or(0);
+            kv_dtype = states[0].caches[0]
+                .as_ref()
+                .and_then(|e| e.keys.as_ref())
+                .map(|k| k.dtype())
+                .unwrap_or(Dtype::Bfloat16);
+            for layer in 0..layer_count {
+                let mut bk =
+                    ops::zeros_dtype(&[wave.len() as i32, 2, cap_max, 128], kv_dtype)?;
+                let mut bv =
+                    ops::zeros_dtype(&[wave.len() as i32, 2, cap_max, 128], kv_dtype)?;
+                for (wi, &si) in wave.iter().enumerate() {
+                    let entry = states[si].caches[layer].as_ref().expect("kv entry");
+                    let k = entry.keys.as_ref().unwrap();
+                    let v = entry.values.as_ref().unwrap();
+                    let len = entry.offset;
+                    let krow = k.index((0..1, 0..2, 0..len, 0..128));
+                    let vrow = v.index((0..1, 0..2, 0..len, 0..128));
+                    bk.try_index_mut(
+                        (wi as i32..wi as i32 + 1, 0..2, 0..len, 0..128),
+                        &krow,
+                    )?;
+                    bv.try_index_mut(
+                        (wi as i32..wi as i32 + 1, 0..2, 0..len, 0..128),
+                        &vrow,
+                    )?;
+                }
+                bkv.push(BatchedKv {
+                    keys: bk,
+                    values: bv,
+                });
+            }
+            kv_lens = wave
+                .iter()
+                .map(|&si| states[si].caches[0].as_ref().unwrap().offset)
+                .collect();
+        }
+        let mut global_step = 0usize;
+        while !active.is_empty() {
+            if !pending.is_empty()
+                && (global_step % 8 == 0
+                    || active.iter().any(|&i| decode_steps[i] >= max_tokens))
+            {
+                for (snap_active, tensor) in pending.drain(..) {
+                    tensor.eval()?;
+                    let ids = tensor.as_slice::<i32>();
+                    for (bi, &i) in snap_active.iter().enumerate() {
+                        if finished[i] {
+                            continue;
+                        }
+                        let id = ids[bi];
+                        if id == config.eos_token_id {
+                            finished[i] = true;
+                            continue;
+                        }
+                        generated[i].push(id as u32);
+                        if generated[i].len() >= max_tokens {
+                            finished[i] = true;
+                        }
+                    }
+                }
+                active.retain(|&i| !finished[i] && decode_steps[i] < max_tokens);
+                if active.is_empty() {
+                    break;
+                }
+                if active.len() < wave.len() {
+                    let old_pos: std::collections::HashMap<usize, usize> = wave
+                        .iter()
+                        .enumerate()
+                        .map(|(p, &si)| (si, p))
+                        .collect();
+                    let mut nbkv: Vec<BatchedKv> = Vec::with_capacity(layer_count);
+                    let mut nlens: Vec<i32> = Vec::with_capacity(active.len());
+                    for layer in 0..layer_count {
+                        let mut bk = ops::zeros_dtype(
+                            &[active.len() as i32, 2, cap_max, 128],
+                            kv_dtype,
+                        )?;
+                        let mut bv = ops::zeros_dtype(
+                            &[active.len() as i32, 2, cap_max, 128],
+                            kv_dtype,
+                        )?;
+                        for (wi, &si) in active.iter().enumerate() {
+                            let p = old_pos[&si] as i32;
+                            let len = kv_lens[p as usize];
+                            let krow =
+                                bkv[layer].keys.index((p..p + 1, 0..2, 0..len, 0..128));
+                            let vrow =
+                                bkv[layer].values.index((p..p + 1, 0..2, 0..len, 0..128));
+                            bk.try_index_mut(
+                                (wi as i32..wi as i32 + 1, 0..2, 0..len, 0..128),
+                                &krow,
+                            )?;
+                            bv.try_index_mut(
+                                (wi as i32..wi as i32 + 1, 0..2, 0..len, 0..128),
+                                &vrow,
+                            )?;
+                        }
+                        nbkv.push(BatchedKv {
+                            keys: bk,
+                            values: bv,
+                        });
+                    }
+                    for &si in &active {
+                        nlens.push(kv_lens[old_pos[&si]]);
+                    }
+                    bkv = nbkv;
+                    kv_lens = nlens;
+                    wave = active.clone();
+                }
+            }
+            let token_stack = ops::concatenate_axis(
+                &wave.iter().map(|&i| current[i].clone()).collect::<Vec<_>>(),
+                0,
+            )?;
+            let embeds = self
+                .language_model
+                .model
+                .embed_tokens
+                .forward(&token_stack)
+                .map_err(anyhow::Error::from)?;
+            let mut cos_parts: Vec<Array> = Vec::with_capacity(wave.len());
+            let mut sin_parts: Vec<Array> = Vec::with_capacity(wave.len());
+            for &i in &wave {
+                let (decode_cos, decode_sin) = states[i].decode_cos_sin.as_ref().unwrap();
+                let s = decode_steps[i] as i32;
+                cos_parts.push(decode_cos.index((s..s + 1, ..)));
+                sin_parts.push(decode_sin.index((s..s + 1, ..)));
+            }
+            let cos_stack = ops::concatenate_axis(&cos_parts, 0)?;
+            let sin_stack = ops::concatenate_axis(&sin_parts, 0)?;
+            let maxlen = *kv_lens.iter().max().unwrap() + 1;
+            let lens_after: Vec<i32> = kv_lens.iter().map(|l| l + 1).collect();
+            let lens_arr =
+                Array::from_slice::<i32>(&lens_after, &[wave.len() as i32, 1, 1, 1]);
+            let ar = arange_i32(maxlen)?.reshape(&[1, 1, 1, maxlen])?;
+            let keep = ar.lt(&lens_arr)?;
+            let mask = keep
+                .as_type::<f32>()?
+                .add(&Array::from_f32(-1.0))?
+                .multiply(&Array::from_f32(10000.0))?
+                .as_dtype(kv_dtype)?;
+            let logits = self.lm_decode_batched(
+                &embeds,
+                &cos_stack,
+                &sin_stack,
+                &mut bkv,
+                &kv_lens,
+                maxlen,
+                &mask,
+            )?;
+            for l in kv_lens.iter_mut() {
+                *l += 1;
+            }
+            let last = logits.index((.., 0..1, ..));
+            let argmax_b = mlx_rs::ops::indexing::argmax_axis(&last, -1, false)?.as_type::<i32>()?;
+            for (bi, &i) in wave.iter().enumerate() {
+                current[i] = argmax_b.index((bi as i32..bi as i32 + 1, ..));
+            }
+            for &i in &wave {
+                decode_steps[i] += 1;
+            }
+            pending.push((wave.clone(), argmax_b));
+            global_step += 1;
+        }
+        for tensor_pair in pending.drain(..) {
+            let (snap_active, tensor) = tensor_pair;
+            tensor.eval()?;
+            let ids = tensor.as_slice::<i32>();
+            for (bi, &i) in snap_active.iter().enumerate() {
+                if finished[i] {
+                    continue;
+                }
+                let id = ids[bi];
+                if id == config.eos_token_id {
+                    finished[i] = true;
+                    continue;
+                }
+                generated[i].push(id as u32);
+                if generated[i].len() >= max_tokens {
+                    finished[i] = true;
+                }
+            }
+        }
+        tracing::debug!(
+            "batch decode {}ms items={} tokens={}",
+            timing_start.elapsed().as_millis(),
+            n,
+            generated.iter().map(|g| g.len()).sum::<usize>()
+        );
+        let mut texts = Vec::with_capacity(n);
+        for (i, (_, _, skip_special)) in items.iter().enumerate() {
+            texts.push(
+                tokenizer
+                    .decode(&generated[i], *skip_special)
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+            );
+        }
+        Ok(texts)
     }
 }
 
