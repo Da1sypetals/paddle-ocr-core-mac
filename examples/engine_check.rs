@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
 use dockit_ocr::pipeline::docpost::features::GrayImage;
-use dockit_ocr::pipeline::docpost::{annotators, math_boundaries, postprocess, tables_stage, Ctx};
+use dockit_ocr::pipeline::docpost::{
+    annotators, math_boundaries, postprocess, tables_stage, text_stage, Ctx,
+};
 use serde_json::{json, Value};
 
 fn main() {
@@ -52,6 +54,28 @@ fn main() {
     annotators::annotate_source_text_structure(&raw_pages, &mut prepared, &mut final_pages);
     let headings_final = final_pages.clone();
     let tables_log = tables_stage::apply(&ctx, &mut prepared, &mut final_pages).unwrap();
+    let mut text_features: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+    let mut label_features: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+    dockit_ocr::pipeline::docpost::features::line_features(
+        &prepared,
+        &gray_fn,
+        &mut text_features,
+        &mut label_features,
+        Some(&measurements),
+    )
+    .unwrap();
+    let mut visual_map = serde_json::Map::new();
+    for (k, v) in text_features {
+        visual_map.insert(k, v);
+    }
+    let mut labels_map = serde_json::Map::new();
+    for (k, v) in label_features {
+        labels_map.insert(k, v);
+    }
+    let (text_log, gate_events, identity_events) =
+        text_stage::process(&ctx, &mut prepared, &mut final_pages, &mut visual_map, &mut labels_map);
 
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::write(
@@ -82,6 +106,26 @@ fn main() {
     std::fs::write(
         out_dir.join("tables_log.json"),
         serde_json::to_string_pretty(&Value::Array(tables_log)).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        out_dir.join("final_text.json"),
+        serde_json::to_string_pretty(&Value::Array(final_pages.clone())).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        out_dir.join("text_log.json"),
+        serde_json::to_string_pretty(&Value::Array(text_log)).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        out_dir.join("gate_events.json"),
+        serde_json::to_string_pretty(&Value::Array(gate_events)).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        out_dir.join("identity_events.json"),
+        serde_json::to_string_pretty(&Value::Array(identity_events)).unwrap(),
     )
     .unwrap();
     println!("engine_check done");

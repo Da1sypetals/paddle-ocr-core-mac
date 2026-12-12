@@ -447,7 +447,6 @@ pub fn apply(
         }
         if new_level == 0 {
             block.label = "text".to_string();
-            block.title_level = None;
             log.push(json!({
                 "kind": "ml_nontitle_demoted",
                 "page": r.page,

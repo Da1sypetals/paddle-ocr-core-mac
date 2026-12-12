@@ -247,6 +247,9 @@ fn line_spans(img: &GrayImage) -> Option<Vec<(usize, usize)>> {
         .into_iter()
         .filter(|&(a, b)| b - a >= 3)
         .collect();
+    if spans.is_empty() {
+        return None;
+    }
     Some(spans)
 }
 
