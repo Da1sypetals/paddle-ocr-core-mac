@@ -7,7 +7,7 @@ use mlx_rs::{
     error::Exception,
     fast::ScaledDotProductAttentionMask,
     macros::ModuleParameters,
-    module::{Module, ModuleParametersExt},
+    module::{Module, ModuleParametersExt, Param},
     nn,
     ops::{
         self,
@@ -18,6 +18,108 @@ use mlx_rs::{
 use serde::Deserialize;
 
 pub type MResult<T> = std::result::Result<T, Exception>;
+
+/// 8bit affine 量化线性层（group_size=64，与 mlx-community 8bit 权重一致）。
+#[derive(Debug, Clone, ModuleParameters)]
+#[module(root = mlx_rs)]
+pub struct QLinear {
+    pub group_size: i32,
+    pub bits: i32,
+    #[param]
+    pub weight: Param<Array>,
+    #[param]
+    pub scales: Param<Array>,
+    #[param]
+    pub biases: Param<Array>,
+    #[param]
+    pub bias: Param<Option<Array>>,
+}
+
+impl QLinear {
+    pub fn new(input_dims: i32, output_dims: i32, with_bias: bool) -> MResult<Self> {
+        let groups = input_dims / 64;
+        Ok(Self {
+            group_size: 64,
+            bits: 8,
+            weight: Param::new(ops::zeros_dtype(
+                &[output_dims, input_dims],
+                Dtype::Uint8,
+            )?),
+            scales: Param::new(ops::zeros_dtype(&[output_dims, groups], Dtype::Bfloat16)?),
+            biases: Param::new(ops::zeros_dtype(&[output_dims, groups], Dtype::Bfloat16)?),
+            bias: Param::new(if with_bias {
+                Some(ops::zeros_dtype(&[output_dims], Dtype::Bfloat16)?)
+            } else {
+                None
+            }),
+        })
+    }
+
+    pub fn forward(&mut self, x: &Array) -> MResult<Array> {
+        let mut out = ops::quantized_matmul(
+            x,
+            &self.weight,
+            &self.scales,
+            self.biases.as_ref(),
+            true,
+            self.group_size,
+            self.bits,
+        )?;
+        if let Some(bias) = self.bias.value.as_ref() {
+            out = out.add(bias)?;
+        }
+        Ok(out)
+    }
+
+    pub fn training_mode(&mut self, _mode: bool) {}
+}
+
+/// 8bit affine 量化嵌入表（group_size=64）。
+#[derive(Debug, Clone, ModuleParameters)]
+#[module(root = mlx_rs)]
+pub struct QEmbedding {
+    pub group_size: i32,
+    pub bits: i32,
+    #[param]
+    pub weight: Param<Array>,
+    #[param]
+    pub scales: Param<Array>,
+    #[param]
+    pub biases: Param<Array>,
+}
+
+impl QEmbedding {
+    pub fn new(num_embeddings: i32, dims: i32) -> MResult<Self> {
+        let groups = dims / 64;
+        Ok(Self {
+            group_size: 64,
+            bits: 8,
+            weight: Param::new(ops::zeros_dtype(&[num_embeddings, dims], Dtype::Uint8)?),
+            scales: Param::new(ops::zeros_dtype(
+                &[num_embeddings, groups],
+                Dtype::Bfloat16,
+            )?),
+            biases: Param::new(ops::zeros_dtype(
+                &[num_embeddings, groups],
+                Dtype::Bfloat16,
+            )?),
+        })
+    }
+
+    pub fn forward(&mut self, x: &Array) -> MResult<Array> {
+        let shape = x.shape().to_vec();
+        let flat = x.flatten(None::<i32>, None::<i32>)?;
+        let w = self.weight.index(&flat);
+        let scales = self.scales.index(&flat);
+        let biases = self.biases.index(&flat);
+        let out = ops::dequantize(&w, &scales, &biases, self.group_size, self.bits)?;
+        let mut ret_shape = shape.clone();
+        ret_shape.push(-1);
+        out.reshape(&ret_shape)
+    }
+
+    pub fn training_mode(&mut self, _mode: bool) {}
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct VisionConfig {
@@ -189,7 +291,7 @@ pub struct VisionEmbeddings {
     #[param]
     pub patch_embedding: nn::Conv2d,
     #[param]
-    pub position_embedding: nn::Embedding,
+    pub position_embedding: QEmbedding,
 }
 
 impl VisionEmbeddings {
@@ -202,7 +304,7 @@ impl VisionEmbeddings {
         .stride(config.patch_size)
         .build()?;
         let num_patches = (config.image_size / config.patch_size).pow(2);
-        let position_embedding = nn::Embedding::new(num_patches, config.hidden_size)?;
+        let position_embedding = QEmbedding::new(num_patches, config.hidden_size)?;
         Ok(Self {
             patch_embedding,
             position_embedding,
@@ -211,10 +313,10 @@ impl VisionEmbeddings {
 
     fn interpolate_pos_encoding(&mut self, height: i32, width: i32) -> MResult<Array> {
         let num_positions = self.position_embedding.weight.as_ref().shape()[0];
-        let dim = self.position_embedding.weight.as_ref().shape()[1];
         let sqrt_num_positions = (num_positions as f64).sqrt() as i32;
         let position_ids = ops::arange::<i32, i32>(None, num_positions, None)?;
         let patch_pos_embed = self.position_embedding.forward(&position_ids)?;
+        let dim = patch_pos_embed.shape()[1];
         let patch_pos_embed =
             patch_pos_embed.reshape(&[1, sqrt_num_positions, sqrt_num_positions, dim])?;
         let interpolated = bilinear_interpolate(&patch_pos_embed.index(0), height, width)?;
@@ -276,9 +378,9 @@ pub struct VisionAttention {
     pub head_dim: i32,
     pub scale: f32,
     #[param]
-    pub qkv: nn::Linear,
+    pub qkv: QLinear,
     #[param]
-    pub out_proj: nn::Linear,
+    pub out_proj: QLinear,
 }
 
 impl VisionAttention {
@@ -290,8 +392,8 @@ impl VisionAttention {
             num_heads,
             head_dim,
             scale: (head_dim as f32).powf(-0.5),
-            qkv: nn::LinearBuilder::new(dim, dim * 3).build()?,
-            out_proj: nn::LinearBuilder::new(dim, dim).build()?,
+            qkv: QLinear::new(dim, dim * 3, true)?,
+            out_proj: QLinear::new(dim, dim, true)?,
         })
     }
 
@@ -413,7 +515,7 @@ fn gelu_exact(x: &Array) -> MResult<Array> {
 #[module(root = mlx_rs)]
 pub struct VisionMlp {
     #[param]
-    pub fc1: nn::Linear,
+    pub fc1: QLinear,
     #[param]
     pub fc2: nn::Linear,
 }
@@ -421,7 +523,7 @@ pub struct VisionMlp {
 impl VisionMlp {
     pub fn new(dim: i32, hidden_dim: i32) -> MResult<Self> {
         Ok(Self {
-            fc1: nn::LinearBuilder::new(dim, hidden_dim).build()?,
+            fc1: QLinear::new(dim, hidden_dim, true)?,
             fc2: nn::LinearBuilder::new(hidden_dim, dim).build()?,
         })
     }
@@ -473,9 +575,9 @@ pub struct VisionProjector {
     #[param]
     pub pre_norm: nn::LayerNorm,
     #[param]
-    pub linear_1: nn::Linear,
+    pub linear_1: QLinear,
     #[param]
-    pub linear_2: nn::Linear,
+    pub linear_2: QLinear,
 }
 
 impl VisionProjector {
@@ -484,8 +586,8 @@ impl VisionProjector {
         Ok(Self {
             spatial_merge_size,
             pre_norm: nn::LayerNormBuilder::new(dim).eps(1e-6).build()?,
-            linear_1: nn::LinearBuilder::new(hidden_size, hidden_size).build()?,
-            linear_2: nn::LinearBuilder::new(hidden_size, context_dim).build()?,
+            linear_1: QLinear::new(hidden_size, hidden_size, true)?,
+            linear_2: QLinear::new(hidden_size, context_dim, true)?,
         })
     }
 
@@ -665,13 +767,13 @@ pub struct LanguageAttention {
     pub head_dim: i32,
     pub scale: f32,
     #[param]
-    pub q_proj: nn::Linear,
+    pub q_proj: QLinear,
     #[param]
-    pub k_proj: nn::Linear,
+    pub k_proj: QLinear,
     #[param]
-    pub v_proj: nn::Linear,
+    pub v_proj: QLinear,
     #[param]
-    pub o_proj: nn::Linear,
+    pub o_proj: QLinear,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -773,10 +875,10 @@ impl LanguageAttention {
             n_kv_heads,
             head_dim,
             scale: (head_dim as f32).powf(-0.5),
-            q_proj: nn::LinearBuilder::new(dim, n_heads * head_dim).bias(false).build()?,
-            k_proj: nn::LinearBuilder::new(dim, n_kv_heads * head_dim).bias(false).build()?,
-            v_proj: nn::LinearBuilder::new(dim, n_kv_heads * head_dim).bias(false).build()?,
-            o_proj: nn::LinearBuilder::new(n_heads * head_dim, dim).bias(false).build()?,
+            q_proj: QLinear::new(dim, n_heads * head_dim, false)?,
+            k_proj: QLinear::new(dim, n_kv_heads * head_dim, false)?,
+            v_proj: QLinear::new(dim, n_kv_heads * head_dim, false)?,
+            o_proj: QLinear::new(n_heads * head_dim, dim, false)?,
         })
     }
 
@@ -837,19 +939,19 @@ impl LanguageAttention {
 #[module(root = mlx_rs)]
 pub struct SwiGluMlp {
     #[param]
-    pub gate_proj: nn::Linear,
+    pub gate_proj: QLinear,
     #[param]
-    pub up_proj: nn::Linear,
+    pub up_proj: QLinear,
     #[param]
-    pub down_proj: nn::Linear,
+    pub down_proj: QLinear,
 }
 
 impl SwiGluMlp {
     pub fn new(dim: i32, hidden_dim: i32) -> MResult<Self> {
         Ok(Self {
-            gate_proj: nn::LinearBuilder::new(dim, hidden_dim).bias(false).build()?,
-            up_proj: nn::LinearBuilder::new(dim, hidden_dim).bias(false).build()?,
-            down_proj: nn::LinearBuilder::new(hidden_dim, dim).bias(false).build()?,
+            gate_proj: QLinear::new(dim, hidden_dim, false)?,
+            up_proj: QLinear::new(dim, hidden_dim, false)?,
+            down_proj: QLinear::new(hidden_dim, dim, false)?,
         })
     }
 
@@ -910,7 +1012,7 @@ impl DecoderLayer {
 #[module(root = mlx_rs)]
 pub struct LanguageInner {
     #[param]
-    pub embed_tokens: nn::Embedding,
+    pub embed_tokens: QEmbedding,
     #[param]
     pub layers: Vec<DecoderLayer>,
     #[param]
@@ -923,7 +1025,7 @@ impl LanguageInner {
             .map(|_| DecoderLayer::new(config))
             .collect::<MResult<Vec<_>>>()?;
         Ok(Self {
-            embed_tokens: nn::Embedding::new(config.vocab_size, config.hidden_size)?,
+            embed_tokens: QEmbedding::new(config.vocab_size, config.hidden_size)?,
             layers,
             norm: nn::RmsNormBuilder::new(config.hidden_size).eps(config.rms_norm_eps).build()?,
         })
@@ -936,16 +1038,14 @@ pub struct LanguageModel {
     #[param]
     pub model: LanguageInner,
     #[param]
-    pub lm_head: nn::Linear,
+    pub lm_head: QLinear,
 }
 
 impl LanguageModel {
     pub fn new(config: &ModelConfig) -> MResult<Self> {
         Ok(Self {
             model: LanguageInner::new(config)?,
-            lm_head: nn::LinearBuilder::new(config.hidden_size, config.vocab_size)
-                .bias(false)
-                .build()?,
+            lm_head: QLinear::new(config.hidden_size, config.vocab_size, false)?,
         })
     }
 }
@@ -1285,7 +1385,7 @@ impl PaddleOcrVlModel {
         cos: &Array,
         sin: &Array,
         bkv: &mut [BatchedKv],
-        kv_lens: &[i32],
+        kv_pos: &Array,
         maxlen: i32,
         mask: &Array,
     ) -> MResult<Array> {
@@ -1319,19 +1419,9 @@ impl PaddleOcrVlModel {
                     .multiply(&cos_b)?
                     .add(&rotate_half(&k)?.multiply(&sin_b)?)?;
                 {
-                    use mlx_rs::ops::indexing::TryIndexMutOp;
                     let kv = &mut bkv[idx];
-                    for (wi, &len) in kv_lens.iter().enumerate() {
-                        let row = wi as i32..wi as i32 + 1;
-                        let k1 = k_rot.index((row.clone(), ..));
-                        let v1 = v.index((row.clone(), ..));
-                        let mut bk = kv.keys.clone();
-                        bk.try_index_mut((row.clone(), 0..2, len..len + 1, 0..128), &k1)?;
-                        kv.keys = bk;
-                        let mut bv = kv.values.clone();
-                        bv.try_index_mut((row, 0..2, len..len + 1, 0..128), &v1)?;
-                        kv.values = bv;
-                    }
+                    kv.keys = kv.keys.put_along_axis(kv_pos, &k_rot, 2)?;
+                    kv.values = kv.values.put_along_axis(kv_pos, &v, 2)?;
                 }
                 let ka = bkv[idx].keys.index((0..b, 0..2, 0..maxlen, 0..128));
                 let va = bkv[idx].values.index((0..b, 0..2, 0..maxlen, 0..128));
@@ -1394,17 +1484,24 @@ impl PaddleOcrVlModel {
         let mut grouped: Vec<Option<Array>> =
             (0..vision_items.len()).map(|_| None).collect();
         let mut gi = 0usize;
+        let mut total_real: i64 = 0;
+        let mut total_padded: i64 = 0;
         while gi < order.len() {
             let group_max = vision_items[order[gi]].1 * vision_items[order[gi]].2;
             let mut group: Vec<usize> = Vec::new();
             while gi < order.len() && group.len() < 32 {
                 let n = vision_items[order[gi]].1 * vision_items[order[gi]].2;
-                if !group.is_empty() && (n as f64) < (2.0 / 3.0) * group_max as f64 {
+                if !group.is_empty() && (n as f64) < 0.85 * group_max as f64 {
                     break;
                 }
                 group.push(order[gi]);
                 gi += 1;
             }
+            total_real += group
+                .iter()
+                .map(|&i| (vision_items[i].1 * vision_items[i].2) as i64)
+                .sum::<i64>();
+            total_padded += group_max as i64 * group.len() as i64;
             let group_items: Vec<(Array, i32, i32)> =
                 group.iter().map(|&i| vision_items[i].clone()).collect();
             let feats = self
@@ -1415,6 +1512,11 @@ impl PaddleOcrVlModel {
                 grouped[*idx] = Some(feat);
             }
         }
+        tracing::debug!(
+            "vision patches real={} padded={}",
+            total_real,
+            total_padded
+        );
         let features_list: Vec<Array> =
             grouped.into_iter().map(|f| f.unwrap()).collect();
         if std::env::var_os("DOCKIT_SYNC_TIMING").is_some() {
@@ -1437,6 +1539,11 @@ impl PaddleOcrVlModel {
                 timing_start,
             )?);
         }
+        tracing::debug!(
+            "batch prefill {}ms items={}",
+            timing_start.elapsed().as_millis(),
+            items.len()
+        );
         let n = items.len();
         let mut generated: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut current: Vec<Array> = states.iter().map(|s| s.first_token.clone()).collect();
@@ -1455,6 +1562,7 @@ impl PaddleOcrVlModel {
         let mut wave: Vec<usize> = active.clone();
         let mut bkv: Vec<BatchedKv> = Vec::new();
         let mut kv_lens: Vec<i32> = Vec::new();
+        let mut arange_full: Option<Array> = None;
         if max_tokens > 0 && n > 0 {
             cap_max = states
                 .iter()
@@ -1501,11 +1609,13 @@ impl PaddleOcrVlModel {
                 .iter()
                 .map(|&si| states[si].caches[0].as_ref().unwrap().offset)
                 .collect();
+            arange_full = Some(arange_i32(cap_max)?.reshape(&[1, 1, 1, cap_max])?);
         }
         let mut global_step = 0usize;
+        let mut wave_token: Option<Array> = None;
         while !active.is_empty() {
             if !pending.is_empty()
-                && (global_step % 8 == 0
+                && (global_step % 32 == 0
                     || active.iter().any(|&i| decode_steps[i] >= max_tokens))
             {
                 for (snap_active, tensor) in pending.drain(..) {
@@ -1574,17 +1684,28 @@ impl PaddleOcrVlModel {
                     bkv = nbkv;
                     kv_lens = nlens;
                     wave = active.clone();
+                    if let Some(tok) = wave_token.take() {
+                        let pos: Vec<i32> =
+                            active.iter().map(|&si| old_pos[&si] as i32).collect();
+                        let pos_arr =
+                            Array::from_slice::<i32>(&pos, &[pos.len() as i32, 1]);
+                        wave_token = Some(
+                            mlx_rs::ops::indexing::take_along_axis(&tok, &pos_arr, 0)?,
+                        );
+                    }
                 }
             }
-            let token_stack = ops::concatenate_axis(
-                &wave.iter().map(|&i| current[i].clone()).collect::<Vec<_>>(),
-                0,
-            )?;
+            if wave_token.is_none() {
+                wave_token = Some(ops::concatenate_axis(
+                    &wave.iter().map(|&i| current[i].clone()).collect::<Vec<_>>(),
+                    0,
+                )?);
+            }
             let embeds = self
                 .language_model
                 .model
                 .embed_tokens
-                .forward(&token_stack)
+                .forward(wave_token.as_ref().unwrap())
                 .map_err(anyhow::Error::from)?;
             let mut cos_parts: Vec<Array> = Vec::with_capacity(wave.len());
             let mut sin_parts: Vec<Array> = Vec::with_capacity(wave.len());
@@ -1600,19 +1721,22 @@ impl PaddleOcrVlModel {
             let lens_after: Vec<i32> = kv_lens.iter().map(|l| l + 1).collect();
             let lens_arr =
                 Array::from_slice::<i32>(&lens_after, &[wave.len() as i32, 1, 1, 1]);
-            let ar = arange_i32(maxlen)?.reshape(&[1, 1, 1, maxlen])?;
+            let ar = arange_full.as_ref().unwrap().index((.., .., .., 0..maxlen));
             let keep = ar.lt(&lens_arr)?;
             let mask = keep
                 .as_type::<f32>()?
                 .add(&Array::from_f32(-1.0))?
                 .multiply(&Array::from_f32(10000.0))?
                 .as_dtype(kv_dtype)?;
+            let pos_arr = Array::from_slice::<i32>(&kv_lens, &[wave.len() as i32, 1, 1, 1]);
+            let kv_pos =
+                mlx_rs::ops::broadcast_to(&pos_arr, &[wave.len() as i32, 2, 1, 128])?;
             let logits = self.lm_decode_batched(
                 &embeds,
                 &cos_stack,
                 &sin_stack,
                 &mut bkv,
-                &kv_lens,
+                &kv_pos,
                 maxlen,
                 &mask,
             )?;
@@ -1621,12 +1745,10 @@ impl PaddleOcrVlModel {
             }
             let last = logits.index((.., 0..1, ..));
             let argmax_b = mlx_rs::ops::indexing::argmax_axis(&last, -1, false)?.as_type::<i32>()?;
-            for (bi, &i) in wave.iter().enumerate() {
-                current[i] = argmax_b.index((bi as i32..bi as i32 + 1, ..));
-            }
             for &i in &wave {
                 decode_steps[i] += 1;
             }
+            wave_token = Some(argmax_b.clone());
             pending.push((wave.clone(), argmax_b));
             global_step += 1;
         }

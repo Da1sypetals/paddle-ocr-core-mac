@@ -22,7 +22,7 @@ enum Commands {
         #[arg(long, default_value = "OCR:")]
         prompt: String,
         /// MLX 权重目录
-        #[arg(long, default_value = "../checkpoints/PaddleOCR-VL-1.8-bf16")]
+        #[arg(long, default_value = "../checkpoints/PaddleOCR-VL-1.8-8bit-MLX")]
         vlm_dir: PathBuf,
         /// 最大生成 token 数
         #[arg(long, default_value_t = 512)]
@@ -42,7 +42,7 @@ enum Commands {
         #[arg(long)]
         output_dir: PathBuf,
         /// PaddleOCR-VL MLX 权重目录
-        #[arg(long, default_value = "../checkpoints/PaddleOCR-VL-1.8-bf16")]
+        #[arg(long, default_value = "../checkpoints/PaddleOCR-VL-1.8-8bit-MLX")]
         vlm_dir: PathBuf,
         /// PP-DocLayoutV4 MLX 权重目录
         #[arg(long, default_value = "../checkpoints/PP-DocLayoutV4-MLX")]
