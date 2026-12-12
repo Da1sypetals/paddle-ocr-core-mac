@@ -284,15 +284,9 @@ fn xy_sort(idxs: Vec<usize>, boxes: &[WorkBox]) -> Vec<usize> {
     }
     let v = cut_band(&idxs, boxes, 0);
     let h = cut_band(&idxs, boxes, 1);
+    // 竖向切分优先：页面以分栏结构为主，横向行距带容易切碎分栏顺序。
     let chosen: Option<(usize, f32)> = match (v, h) {
-        (Some((mv, wv)), Some((mh, wh))) => {
-            if wv >= wh {
-                Some((0, mv))
-            } else {
-                Some((1, mh))
-            }
-        }
-        (Some((mv, _)), None) => Some((0, mv)),
+        (Some((mv, _)), _) => Some((0, mv)),
         (None, Some((mh, _))) => Some((1, mh)),
         (None, None) => None,
     };
