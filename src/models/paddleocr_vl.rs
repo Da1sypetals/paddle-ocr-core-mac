@@ -1491,7 +1491,7 @@ impl PaddleOcrVlModel {
             let mut group: Vec<usize> = Vec::new();
             while gi < order.len() && group.len() < 32 {
                 let n = vision_items[order[gi]].1 * vision_items[order[gi]].2;
-                if !group.is_empty() && (n as f64) < 0.95 * group_max as f64 {
+                if !group.is_empty() && (n as f64) < 0.85 * group_max as f64 {
                     break;
                 }
                 group.push(order[gi]);
