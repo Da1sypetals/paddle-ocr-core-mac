@@ -1,5 +1,9 @@
+pub mod basic;
+pub mod block;
 pub mod fast_html;
 pub mod features;
+pub mod merge_table;
+pub mod title_level;
 pub mod trees;
 
 use std::cell::{Cell, RefCell};

@@ -282,7 +282,7 @@ fn line_bounds(img: &GrayImage, spans: &[(usize, usize)]) -> (Vec<[usize; 4]>, V
 /// 精确欧氏距离变换（到最近零像素），对应 cv2.distanceTransform 的 L2 距离。
 fn distance_transform(img: &GrayImage) -> Vec<f32> {
     let (w, h) = (img.w, img.h);
-    let inf = 1e20f64;
+    let inf = 1e12f64;
     let mut f: Vec<f64> = img
         .px
         .iter()
@@ -319,7 +319,7 @@ fn edt_1d(f: &mut [f64], v: &mut [usize], z: &mut [f64], n: usize) {
     if n == 0 {
         return;
     }
-    let inf = 1e20f64;
+    let inf = 1e12f64;
     let mut k = 0usize;
     v[0] = 0;
     z[0] = f64::NEG_INFINITY;
@@ -340,11 +340,37 @@ fn edt_1d(f: &mut [f64], v: &mut [usize], z: &mut [f64], n: usize) {
         while z[k + 1] < q as f64 {
             k += 1;
         }
-        let dx = (q - v[k]) as f64;
+        let dx = q as f64 - v[k] as f64;
         f[q] = dx * dx + f[v[k]];
         if f[q] > inf {
             f[q] = inf;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edt_small() {
+        let img = GrayImage {
+            w: 5,
+            h: 5,
+            px: vec![
+                1, 1, 0, 1, 1,
+                1, 1, 1, 1, 1,
+                0, 1, 1, 1, 0,
+                1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1,
+            ],
+        };
+        let d = distance_transform(&img);
+        for y in 0..5 {
+            eprintln!("{:?}", &d[y * 5..(y + 1) * 5]);
+        }
+        assert!(d.iter().all(|&v| v < 10.0), "distance too large");
+        assert!((d[6] - std::f32::consts::SQRT_2).abs() < 0.01);
     }
 }
 
