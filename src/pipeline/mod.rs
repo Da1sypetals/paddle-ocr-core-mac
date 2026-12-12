@@ -46,8 +46,8 @@ pub fn run_pdf(
     vl_model: &mut PaddleOcrVlModel,
     vl_config: &crate::models::paddleocr_vl::ModelConfig,
     tokenizer: &tokenizers::Tokenizer,
+    renderer: &mut pdf::PdfRenderer,
 ) -> Result<PathBuf> {
-    let mut renderer = pdf::PdfRenderer::new()?;
     let pages = renderer.render_pdf(pdf_path)?;
     let stem = pdf_path
         .file_stem()

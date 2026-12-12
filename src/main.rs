@@ -102,6 +102,7 @@ fn main() -> Result<()> {
             layout_dir,
         } => {
             let mut models = pipeline::load_models(&vlm_dir, &layout_dir)?;
+            let mut renderer = pipeline::pdf::PdfRenderer::new()?;
             for input in &inputs {
                 let t = std::time::Instant::now();
                 tracing::info!("开始处理 {input:?}");
@@ -112,6 +113,7 @@ fn main() -> Result<()> {
                     &mut models.vl,
                     &models.vl_config,
                     &models.tokenizer,
+                    &mut renderer,
                 )?;
                 tracing::info!("完成 {out:?} 用时 {:.1}s", t.elapsed().as_secs_f32());
             }
