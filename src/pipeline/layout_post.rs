@@ -168,8 +168,8 @@ pub fn layout_postprocess(
         return Vec::new();
     }
 
-    // 按阅读顺序排序。
-    boxes.sort_by_key(|b| b.order);
+    // 按几何阅读顺序（XY-cut）排序：V3 的 GlobalPointer 顺序在多栏页面会跨栏跳转。
+    geometric_reading_order(&mut boxes);
 
     // unclip_boxes，ratio=(1.0, 1.0)：恒等，但保持公式完整。
     for b in boxes.iter_mut() {
@@ -233,6 +233,114 @@ fn overlap_small(a: &[i32; 4], b: &[i32; 4]) -> f64 {
         inter / small
     } else {
         0.0
+    }
+}
+
+/// 几何阅读顺序（XY-cut）：在横向与纵向空白带中选择较宽的一条切分，递归排序。
+/// axis=0 表示竖向切分（按 coord[0]/coord[2]，左右分组），axis=1 表示横向切分。
+fn cut_band(idxs: &[usize], boxes: &[WorkBox], axis: usize) -> Option<(f32, f32)> {
+    let lo = axis;
+    let hi = axis + 2;
+    let mut edges: Vec<f32> = Vec::with_capacity(idxs.len() * 2);
+    for &i in idxs {
+        edges.push(boxes[i].coord[lo]);
+        edges.push(boxes[i].coord[hi]);
+    }
+    edges.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    edges.dedup();
+    let mut best: Option<(f32, f32)> = None;
+    for w in edges.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if b - a <= 0.0 {
+            continue;
+        }
+        let mid = (a + b) / 2.0;
+        let mut left_count = 0usize;
+        let mut crosses = false;
+        for &i in idxs {
+            let (x0, x1) = (boxes[i].coord[lo], boxes[i].coord[hi]);
+            if x0 < mid && mid < x1 {
+                crosses = true;
+                break;
+            }
+            if x1 <= mid {
+                left_count += 1;
+            }
+        }
+        if crosses || left_count == 0 || left_count == idxs.len() {
+            continue;
+        }
+        let width = b - a;
+        if best.map_or(true, |(_, bw)| width > bw) {
+            best = Some((mid, width));
+        }
+    }
+    best
+}
+
+fn xy_sort(idxs: Vec<usize>, boxes: &[WorkBox]) -> Vec<usize> {
+    if idxs.len() <= 1 {
+        return idxs;
+    }
+    let v = cut_band(&idxs, boxes, 0);
+    let h = cut_band(&idxs, boxes, 1);
+    let chosen: Option<(usize, f32)> = match (v, h) {
+        (Some((mv, wv)), Some((mh, wh))) => {
+            if wv >= wh {
+                Some((0, mv))
+            } else {
+                Some((1, mh))
+            }
+        }
+        (Some((mv, _)), None) => Some((0, mv)),
+        (None, Some((mh, _))) => Some((1, mh)),
+        (None, None) => None,
+    };
+    match chosen {
+        None => {
+            let mut v = idxs;
+            v.sort_by(|&a, &b| {
+                boxes[a]
+                    .coord[1]
+                    .partial_cmp(&boxes[b].coord[1])
+                    .unwrap()
+                    .then(
+                        boxes[a]
+                            .coord[0]
+                            .partial_cmp(&boxes[b].coord[0])
+                            .unwrap(),
+                    )
+                    .then(a.cmp(&b))
+            });
+            v
+        }
+        Some((axis, mid)) => {
+            let lo = axis;
+            let (mut left, mut right): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+            for i in idxs {
+                if boxes[i].coord[lo] >= mid {
+                    right.push(i);
+                } else {
+                    left.push(i);
+                }
+            }
+            let mut out = xy_sort(left, boxes);
+            out.extend(xy_sort(right, boxes));
+            out
+        }
+    }
+}
+
+fn geometric_reading_order(boxes: &mut Vec<WorkBox>) {
+    if boxes.len() <= 1 {
+        return;
+    }
+    let idxs: Vec<usize> = (0..boxes.len()).collect();
+    let order = xy_sort(idxs, boxes);
+    let old = boxes.clone();
+    for (dst, &src) in order.iter().enumerate() {
+        boxes[dst] = old[src].clone();
+        boxes[dst].order = dst as i32;
     }
 }
 
