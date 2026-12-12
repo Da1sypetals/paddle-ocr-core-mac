@@ -182,11 +182,15 @@ pub fn apply(
                 if gap == 1
                     && x.chars().filter(|&c| c == '(' || c == '（').count()
                         > x.chars().filter(|&c| c == ')' || c == '）').count()
-                    && (y[..100.min(y.len())].contains(')')
+                    && (y.chars().take(100).collect::<String>().contains(')')
                         || y.chars().rev().take(10).collect::<String>().contains(')')
                         || (wide_paren
-                            && (y[..100.min(y.len())].contains('）')
-                                || y.chars().rev().take(10).collect::<String>().contains('）'))))
+                            && (format!(
+                                "{}{}",
+                                y.chars().take(100).collect::<String>(),
+                                y.chars().rev().take(10).collect::<String>()
+                            )
+                            .contains('）'))))
                 {
                     add(&mut proposals, &out, &inc, a, b, "open_parenthesis", 6);
                 }
