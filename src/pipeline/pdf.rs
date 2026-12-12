@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use pdfium_render::prelude::*;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// PDF 渲染缩放（对应 paddlex PDF_RENDER_SCALE，2.0 = 144 DPI）。
 pub const PDF_RENDER_SCALE: f64 = 2.0;
@@ -44,35 +44,9 @@ fn render_scale(w_pt: f64, h_pt: f64, page_index: usize) -> Result<f64> {
 
 impl PdfRenderer {
     pub fn new() -> Result<Self> {
-        let mut errors: Vec<String> = Vec::new();
-        if let Ok(lib) = std::env::var("DOCKIT_PDFIUM_LIB") {
-            match Pdfium::bind_to_library(Path::new(&lib)) {
-                Ok(bindings) => return Ok(Self { pdfium: Pdfium::new(bindings) }),
-                Err(e) => errors.push(format!("{lib}: {e}")),
-            }
-        }
-        match Pdfium::bind_to_system_library() {
-            Ok(bindings) => return Ok(Self { pdfium: Pdfium::new(bindings) }),
-            Err(e) => errors.push(format!("system: {e}")),
-        }
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                candidates.push(dir.join("lib").join(Pdfium::pdfium_platform_library_name()));
-                candidates.push(dir.join(Pdfium::pdfium_platform_library_name()));
-            }
-        }
-        candidates.push(PathBuf::from("lib").join(Pdfium::pdfium_platform_library_name()));
-        candidates.push(PathBuf::from("/opt/homebrew/lib").join(Pdfium::pdfium_platform_library_name()));
-        candidates.push(PathBuf::from("/usr/local/lib").join(Pdfium::pdfium_platform_library_name()));
-        for cand in candidates {
-            if cand.exists() {
-                if let Ok(bindings) = Pdfium::bind_to_library(&cand) {
-                    return Ok(Self { pdfium: Pdfium::new(bindings) });
-                }
-            }
-        }
-        anyhow::bail!("libpdfium load failed ({})", errors.join("; "))
+        Ok(Self {
+            pdfium: Pdfium::default(),
+        })
     }
 
     /// 渲染 PDF 全部页面为 RGB 图像（DynamicImage::ImageRgb8）。

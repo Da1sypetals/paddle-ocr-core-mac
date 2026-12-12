@@ -8,7 +8,7 @@ mlx-rs = { path = "vendor/mlx-rs/mlx-rs", features = ["safetensors"] }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 image = "0.25.10"
-pdfium-render = "0.9.7"
+pdfium-render = { version = "0.9.7", features = ["libc++"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokenizers = "0.23.2"
