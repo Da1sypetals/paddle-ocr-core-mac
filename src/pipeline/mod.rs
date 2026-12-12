@@ -127,6 +127,7 @@ pub fn run_pdf(
         let filtered = crate::pipeline::layout_post::filter_boxes(&prep.det_boxes);
         let cropped = blocks::crop_by_boxes(page, &filtered);
         let merged = blocks::merge_blocks(cropped, &non_merge_labels);
+        let merged = blocks::merge_text_paragraphs(merged, page);
 
         let figures: Vec<(String, [i32; 4])> = prep
             .imgs_in_doc
@@ -161,6 +162,12 @@ pub fn run_pdf(
                 }
             }
             entry_index.insert((page_idx, j), entries.len());
+            tracing::debug!(
+                "entry page={} label={} bbox={:?}",
+                page_idx,
+                block.label,
+                block.bbox
+            );
             entries.push(VlmEntry {
                 page: page_idx,
                 block: j,
@@ -173,21 +180,27 @@ pub fn run_pdf(
         page_blocks.push(merged);
     }
 
-    // VL 识别（贪心、4096 tokens）。
-    for e in entries.iter_mut() {
-        let is_table =
-            page_blocks[e.page][e.block].label == "table";
-        let text = vl_model.generate(
-            &e.image,
-            &e.prompt,
+    // VL 识别（贪心、4096 tokens）：分批解码，权重读取在批内共享。
+    const VL_BATCH: usize = 32;
+    for chunk in entries.chunks_mut(VL_BATCH) {
+        let items: Vec<(&DynamicImage, &str, bool)> = chunk
+            .iter()
+            .map(|e| {
+                let is_table = page_blocks[e.page][e.block].label == "table";
+                (&e.image, e.prompt.as_str(), !is_table)
+            })
+            .collect();
+        let texts = vl_model.generate_batch(
+            &items,
             MAX_NEW_TOKENS,
             DEFAULT_MIN_PIXELS,
             DEFAULT_MAX_PIXELS,
             vl_config,
             tokenizer,
-            !is_table,
         )?;
-        e.content = text;
+        for (e, text) in chunk.iter_mut().zip(texts) {
+            e.content = text;
+        }
     }
 
     // 组装每页解析结果。
