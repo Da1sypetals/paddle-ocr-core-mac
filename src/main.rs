@@ -62,6 +62,12 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
     let cli = Cli::parse();
     match cli.command {
         Commands::VlTest {
@@ -98,7 +104,7 @@ fn main() -> Result<()> {
             let mut models = pipeline::load_models(&vlm_dir, &layout_dir)?;
             for input in &inputs {
                 let t = std::time::Instant::now();
-                println!("开始处理 {input:?}");
+                tracing::info!("开始处理 {input:?}");
                 let out = pipeline::run_pdf(
                     input,
                     &output_dir,
@@ -107,7 +113,7 @@ fn main() -> Result<()> {
                     &models.vl_config,
                     &models.tokenizer,
                 )?;
-                println!("完成 {out:?} 用时 {:.1}s", t.elapsed().as_secs_f32());
+                tracing::info!("完成 {out:?} 用时 {:.1}s", t.elapsed().as_secs_f32());
             }
             Ok(())
         }
@@ -125,7 +131,7 @@ fn main() -> Result<()> {
                     b.bbox, b.label, b.reading_order, b.score
                 );
             }
-            eprintln!("total {}", boxes.len());
+            tracing::info!("total {}", boxes.len());
             Ok(())
         }
     }

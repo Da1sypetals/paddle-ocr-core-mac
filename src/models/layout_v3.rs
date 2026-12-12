@@ -1594,7 +1594,7 @@ impl LayoutModel {
                 loaded.keys().map(|k| k.to_string()).collect();
             let missing: Vec<&String> = param_keys.difference(&loaded_keys).collect();
             let extra: Vec<&String> = loaded_keys.difference(&param_keys).collect();
-            eprintln!(
+            tracing::debug!(
                 "[params] model={} loaded={} missing={} extra={}",
                 params.len(),
                 loaded.len(),
@@ -1602,10 +1602,10 @@ impl LayoutModel {
                 extra.len()
             );
             for k in missing.iter().take(20) {
-                eprintln!("[params] MISSING {k}");
+                tracing::debug!("[params] MISSING {k}");
             }
             for k in extra.iter().take(20) {
-                eprintln!("[params] EXTRA {k}");
+                tracing::debug!("[params] EXTRA {k}");
             }
         }
         model.set_training(false);

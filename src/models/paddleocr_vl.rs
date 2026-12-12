@@ -74,7 +74,7 @@ pub fn print_stats(name: &str, arr: &Array) {
     }
     let data = flat.as_slice::<f32>();
     if data.is_empty() {
-        eprintln!("[stats] {name}: empty shape={:?}", arr.shape());
+        tracing::debug!("[stats] {name}: empty shape={:?}", arr.shape());
         return;
     }
     let n = data.len() as f64;
@@ -87,7 +87,7 @@ pub fn print_stats(name: &str, arr: &Array) {
         .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i)
         .unwrap_or(0);
-    eprintln!(
+    tracing::debug!(
         "[stats] {name}: shape={:?} dtype={:?} mean={mean:.6} std={:.6} max_abs={max_abs:.6} argmax_abs={argmax_abs} argmax_val={:.6}",
         arr.shape(),
         arr.dtype(),
@@ -110,7 +110,7 @@ fn rotate_half(x: &Array) -> MResult<Array> {
     let parts = x.split_axis(&[half], axis)?;
     let x1 = &parts[0];
     let x2 = &parts[1];
-    let neg_x2 = x2.multiply(&Array::from_f32(-1.0))?;
+    let neg_x2 = x2.negative()?;
     ops::concatenate_axis(&[neg_x2, x1.clone()], axis)
 }
 
@@ -342,6 +342,16 @@ fn apply_rotary_pos_emb_vision(tensor: &Array, freqs: &Array) -> MResult<Array> 
         .as_dtype(orig_dtype)
 }
 
+/// 精确 GELU（erf）：以 f32 计算后转回输入精度。
+fn gelu_exact(x: &Array) -> MResult<Array> {
+    let orig_dtype = x.dtype();
+    let xf = x.as_type::<f32>()?;
+    let y = xf
+        .multiply(&(ops::erf(&(xf.divide(&Array::from_f32(std::f32::consts::SQRT_2))?))?.add(&Array::from_f32(1.0))?))?
+        .divide(&Array::from_f32(2.0))?;
+    y.as_dtype(orig_dtype)
+}
+
 #[derive(Debug, Clone, ModuleParameters)]
 #[module(root = mlx_rs)]
 pub struct VisionMlp {
@@ -349,8 +359,6 @@ pub struct VisionMlp {
     pub fc1: nn::Linear,
     #[param]
     pub fc2: nn::Linear,
-    #[param]
-    pub activation_fn: nn::Gelu,
 }
 
 impl VisionMlp {
@@ -358,15 +366,12 @@ impl VisionMlp {
         Ok(Self {
             fc1: nn::LinearBuilder::new(dim, hidden_dim).build()?,
             fc2: nn::LinearBuilder::new(hidden_dim, dim).build()?,
-            activation_fn: nn::Gelu {
-                approximate: nn::GeluApprox::Precise,
-            },
         })
     }
 
     pub fn call(&mut self, x: &Array) -> MResult<Array> {
         let hidden = self.fc1.forward(x)?;
-        let hidden = self.activation_fn.forward(&hidden)?;
+        let hidden = gelu_exact(&hidden)?;
         self.fc2.forward(&hidden)
     }
 }
@@ -413,8 +418,6 @@ pub struct VisionProjector {
     #[param]
     pub linear_1: nn::Linear,
     #[param]
-    pub act: nn::Gelu,
-    #[param]
     pub linear_2: nn::Linear,
 }
 
@@ -425,9 +428,6 @@ impl VisionProjector {
             spatial_merge_size,
             pre_norm: nn::LayerNormBuilder::new(dim).eps(1e-6).build()?,
             linear_1: nn::LinearBuilder::new(hidden_size, hidden_size).build()?,
-            act: nn::Gelu {
-                approximate: nn::GeluApprox::None,
-            },
             linear_2: nn::LinearBuilder::new(hidden_size, context_dim).build()?,
         })
     }
@@ -446,7 +446,7 @@ impl VisionProjector {
             .transpose_axes(&[0, 1, 3, 2, 4, 5])?
             .reshape(&[t * h_block * w_block, self.spatial_merge_size * self.spatial_merge_size * d])?;
         let hidden = self.linear_1.forward(&merged)?;
-        let hidden = self.act.forward(&hidden)?;
+        let hidden = gelu_exact(&hidden)?;
         self.linear_2.forward(&hidden)
     }
 }
@@ -566,21 +566,39 @@ pub struct KvEntry {
     pub keys: Option<Array>,
     pub values: Option<Array>,
     pub offset: i32,
+    pub capacity: i32,
 }
 
 impl KvEntry {
     pub fn update_and_fetch(&mut self, keys: Array, values: Array) -> MResult<(Array, Array)> {
-        let (next_keys, next_values) = match (self.keys.take(), self.values.take()) {
-            (Some(k), Some(v)) => (
-                ops::concatenate_axis(&[k, keys], 2)?,
-                ops::concatenate_axis(&[v, values], 2)?,
-            ),
-            _ => (keys, values),
-        };
-        self.offset = next_keys.shape()[2];
-        self.keys = Some(next_keys.clone());
-        self.values = Some(next_values.clone());
-        Ok((next_keys, next_values))
+        use mlx_rs::ops::indexing::TryIndexMutOp;
+
+        let shape = keys.shape().to_vec();
+        let len = shape[2];
+        if self.keys.is_none() {
+            let cap = self.capacity.max(len);
+            let buf_shape = [shape[0], shape[1], cap, shape[3]];
+            self.keys = Some(mlx_rs::ops::zeros_dtype(&buf_shape, keys.dtype())?);
+            self.values = Some(mlx_rs::ops::zeros_dtype(&buf_shape, values.dtype())?);
+        }
+        let start = self.offset;
+        let end = start + len;
+        let mut buf_k = self.keys.take().unwrap();
+        buf_k.try_index_mut((0..shape[0], 0..shape[1], start..end, 0..shape[3]), &keys)?;
+        let mut buf_v = self.values.take().unwrap();
+        buf_v.try_index_mut((0..shape[0], 0..shape[1], start..end, 0..shape[3]), &values)?;
+        self.offset = end;
+        let fetched_keys = buf_k.index((0..shape[0], 0..shape[1], 0..end, 0..shape[3]));
+        let fetched_values = buf_v.index((0..shape[0], 0..shape[1], 0..end, 0..shape[3]));
+        tracing::debug!(
+            "kv fetch len={len} offset={} keys={:?} values={:?}",
+            self.offset,
+            fetched_keys.shape(),
+            fetched_values.shape()
+        );
+        self.keys = Some(buf_k);
+        self.values = Some(buf_v);
+        Ok((fetched_keys, fetched_values))
     }
 }
 
@@ -830,6 +848,12 @@ impl PaddleOcrVlModel {
         model
             .load_safetensors(&weights)
             .with_context(|| format!("load safetensors {weights:?}"))?;
+        tracing::debug!(
+            "loaded dtypes patch={:?} embed={:?} gate={:?}",
+            model.visual.embeddings.patch_embedding.weight.dtype(),
+            model.language_model.model.embed_tokens.weight.dtype(),
+            model.language_model.model.layers[0].mlp.gate_proj.weight.dtype()
+        );
         if std::env::var_os("DOCKIT_DEBUG_PARAMS").is_some() {
             use mlx_rs::module::ModuleParameters as _;
             let loaded = Array::load_safetensors(&weights)?;
@@ -842,7 +866,7 @@ impl PaddleOcrVlModel {
             let mut extra: Vec<&String> = loaded_keys.difference(&param_keys).collect();
             missing.sort();
             extra.sort();
-            eprintln!(
+            tracing::debug!(
                 "[params] model={} loaded={} missing={} extra={}",
                 params.len(),
                 loaded.len(),
@@ -850,10 +874,10 @@ impl PaddleOcrVlModel {
                 extra.len()
             );
             for k in missing.iter().take(40) {
-                eprintln!("[params] MISSING {k}");
+                tracing::debug!("[params] MISSING {k}");
             }
             for k in extra.iter().take(40) {
-                eprintln!("[params] EXTRA {k}");
+                tracing::debug!("[params] EXTRA {k}");
             }
         }
         Ok(model)
@@ -862,7 +886,6 @@ impl PaddleOcrVlModel {
     fn language_forward(
         &mut self,
         inputs_embeds: &Array,
-        position_ids: &Array,
         cos_sin: &(Array, Array),
         caches: &mut [Option<KvEntry>],
         causal: bool,
@@ -893,6 +916,7 @@ impl PaddleOcrVlModel {
         tokenizer: &tokenizers::Tokenizer,
         skip_special_tokens: bool,
     ) -> Result<String> {
+        let timing_start = std::time::Instant::now();
         let processed = preprocess_image(image, min_pixels, max_pixels, &config.vision_config);
         debug_assert!(debug_stats_enabled() || true);
         let grid_thw = Array::from_slice::<i32>(
@@ -923,6 +947,7 @@ impl PaddleOcrVlModel {
             .visual
             .call(&pixel_values, &grid_thw, 0)
             .map_err(anyhow::Error::from)?;
+        tracing::debug!("vision {}ms", timing_start.elapsed().as_millis());
         print_stats("vision.features", &image_features);
 
         let inputs_embeds = self
@@ -958,21 +983,48 @@ impl PaddleOcrVlModel {
         )?;
 
         let layer_count = self.language_model.model.layers.len();
-        let mut caches: Vec<Option<KvEntry>> = (0..layer_count).map(|_| Some(KvEntry::default())).collect();
+        let kv_capacity = seq_len + max_tokens as i32;
+        let mut caches: Vec<Option<KvEntry>> = (0..layer_count)
+            .map(|_| {
+                Some(KvEntry {
+                    capacity: kv_capacity,
+                    ..Default::default()
+                })
+            })
+            .collect();
 
         let logits = self.language_forward(
             &merged,
-            &position_ids,
             &cos_sin,
             &mut caches,
             true,
             0,
         )?;
+        tracing::debug!("prefill {}ms", timing_start.elapsed().as_millis());
         print_stats("lm.prefill_logits", &logits);
 
         let mut generated: Vec<u32> = Vec::new();
         let mut next_token = argmax_last(&logits)?;
         let mut cache_offset = seq_len;
+        let decode_cos_sin = if max_tokens > 0 {
+            let base = cache_offset + rope_delta;
+            let positions: Vec<i32> = (0..max_tokens as i32).map(|t| base + t).collect();
+            let mut pos_vec = Vec::with_capacity(positions.len() * 3);
+            for _ in 0..3 {
+                pos_vec.extend_from_slice(&positions);
+            }
+            let pos_ids_all =
+                Array::from_slice::<i32>(&pos_vec, &[3, max_tokens as i32, 1]);
+            Some(mrope_cos_sin(
+                &pos_ids_all,
+                config.head_dim,
+                config.rope_theta,
+                config.rope_scaling.mrope_section,
+                target_dtype,
+            )?)
+        } else {
+            None
+        };
         for step in 0..max_tokens {
             if next_token == config.eos_token_id {
                 break;
@@ -988,18 +1040,11 @@ impl PaddleOcrVlModel {
                 .embed_tokens
                 .forward(&token_arr)
                 .map_err(anyhow::Error::from)?;
-            let pos_value = cache_offset + rope_delta;
-            let pos_ids = Array::from_slice::<i32>(&vec![pos_value; 3], &[3, 1, 1]);
-            let (cos1, sin1) = mrope_cos_sin(
-                &pos_ids,
-                config.head_dim,
-                config.rope_theta,
-                config.rope_scaling.mrope_section,
-                target_dtype,
-            )?;
+            let (decode_cos, decode_sin) = decode_cos_sin.as_ref().unwrap();
+            let cos1 = decode_cos.index((step as i32..step as i32 + 1, ..));
+            let sin1 = decode_sin.index((step as i32..step as i32 + 1, ..));
             let logits1 = self.language_forward(
                 &embeds,
-                &pos_ids,
                 &(cos1, sin1),
                 &mut caches,
                 false,
@@ -1008,6 +1053,11 @@ impl PaddleOcrVlModel {
             next_token = argmax_last(&logits1)?;
             cache_offset += 1;
         }
+        tracing::debug!(
+            "decode {}ms tokens={}",
+            timing_start.elapsed().as_millis(),
+            generated.len()
+        );
         let text = tokenizer
             .decode(&generated, skip_special_tokens)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;

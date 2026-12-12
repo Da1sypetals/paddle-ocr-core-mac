@@ -22,3 +22,5 @@ imageproc = "0.27.0"
 fancy-regex = "0.21.0"
 linfa-clustering = "0.9.0"
 ndarray = "0.16"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
