@@ -47,6 +47,9 @@ enum Commands {
         /// PP-DocLayoutV4 MLX 权重目录
         #[arg(long, default_value = "../checkpoints/PP-DocLayoutV4-MLX")]
         layout_dir: PathBuf,
+        /// doc_postprocess 模型包目录
+        #[arg(long, default_value = "../checkpoints/doc_postprocess_models")]
+        docpost_dir: PathBuf,
     },
     /// 对单张图片运行 PP-DocLayoutV4 版面分析（MLX）
     LayoutTest {
@@ -100,6 +103,7 @@ fn main() -> Result<()> {
             output_dir,
             vlm_dir,
             layout_dir,
+            docpost_dir,
         } => {
             let mut models = pipeline::load_models(&vlm_dir, &layout_dir)?;
             let mut renderer = pipeline::pdf::PdfRenderer::new()?;
@@ -114,6 +118,7 @@ fn main() -> Result<()> {
                     &models.vl_config,
                     &models.tokenizer,
                     &mut renderer,
+                    &docpost_dir,
                 )?;
                 tracing::info!("完成 {out:?} 用时 {:.1}s", t.elapsed().as_secs_f32());
             }

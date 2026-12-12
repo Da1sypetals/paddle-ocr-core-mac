@@ -48,6 +48,7 @@ pub fn run_pdf(
     vl_config: &crate::models::paddleocr_vl::ModelConfig,
     tokenizer: &tokenizers::Tokenizer,
     renderer: &mut pdf::PdfRenderer,
+    docpost_dir: &Path,
 ) -> Result<PathBuf> {
     let pages = renderer.render_pdf(pdf_path)?;
     let stem = pdf_path
@@ -354,6 +355,18 @@ pub fn run_pdf(
         )?;
     }
 
+    // 多页文档且模型包可用时走 doc_postprocess 引擎（与官方 restructure_pages 等价）。
+    if pages_final.len() > 1 && docpost_dir.join("bundle.json").exists() {
+        return run_pdf_with_engine(
+            pdf_path,
+            output_dir,
+            &stem,
+            &pages,
+            &pages_final,
+            docpost_dir,
+        );
+    }
+
     restructure::merge_tables_across_pages(&mut pages_final);
     restructure::assign_levels(&mut pages_final);
 
@@ -398,6 +411,176 @@ pub struct Models {
     pub vl: PaddleOcrVlModel,
     pub vl_config: crate::models::paddleocr_vl::ModelConfig,
     pub tokenizer: tokenizers::Tokenizer,
+}
+
+fn run_pdf_with_engine(
+    pdf_path: &Path,
+    output_dir: &Path,
+    stem: &str,
+    pages: &[DynamicImage],
+    pages_final: &[Vec<FinalBlock>],
+    docpost_dir: &Path,
+) -> Result<PathBuf> {
+    use docpost::features::GrayImage;
+    use docpost::textutil::py_round;
+    use serde_json::json;
+
+    let model_settings = json!({
+        "use_doc_preprocessor": false,
+        "use_layout_detection": true,
+        "use_chart_recognition": false,
+        "use_seal_recognition": false,
+        "use_ocr_for_image_block": false,
+        "format_block_content": false,
+        "merge_layout_blocks": true,
+        "use_layout_deform": false,
+        "markdown_ignore_labels": [
+            "number", "footnote", "header", "header_image",
+            "footer", "footer_image", "aside_text"
+        ],
+    });
+    let mut input_pages: Vec<serde_json::Value> = Vec::new();
+    for (page_idx, fin) in pages_final.iter().enumerate() {
+        let page_img = &pages[page_idx];
+        let (pw, ph) = (page_img.width() as f64, page_img.height() as f64);
+        let norm = |v: i32, size: f64| -> i64 {
+            py_round(v as f64 / size * 1000.0).clamp(0.0, 1000.0) as i64
+        };
+        let blocks_json: Vec<serde_json::Value> = fin
+            .iter()
+            .map(|b| {
+                json!({
+                    "block_label": b.label,
+                    "block_bbox": [
+                        norm(b.bbox[0], pw),
+                        norm(b.bbox[1], ph),
+                        norm(b.bbox[2], pw),
+                        norm(b.bbox[3], ph),
+                    ],
+                    "block_content": b.content,
+                })
+            })
+            .collect();
+        input_pages.push(json!({
+            "parsing_res_list": blocks_json,
+            "width": page_img.width(),
+            "height": page_img.height(),
+            "model_settings": model_settings.clone(),
+            "input_path": pdf_path.to_string_lossy(),
+            "page_index": page_idx,
+            "page_count": pages_final.len(),
+        }));
+    }
+    let grays: Vec<Option<GrayImage>> = pages
+        .iter()
+        .map(|img| Some(GrayImage::from_rgb8(&img.to_rgb8())))
+        .collect();
+    let gray_fn = |pi: usize| -> Option<GrayImage> { grays.get(pi).cloned().flatten() };
+    let mut measurements = docpost::features::Measurements {
+        lines: HashMap::new(),
+    };
+    let features_map =
+        docpost::features::heading_features(&input_pages, &gray_fn, Some(&mut measurements));
+    let mut features_obj = serde_json::Map::new();
+    for (k, v) in features_map {
+        features_obj.insert(k, v);
+    }
+    let visual = json!({ "features": features_obj });
+
+    let ctx = docpost::Ctx::new(docpost_dir.to_path_buf());
+    let mut raw_pages = input_pages.clone();
+    docpost::math_boundaries::apply(&mut raw_pages);
+    *ctx.raw_pages.borrow_mut() = Some(serde_json::Value::Array(raw_pages.clone()));
+    *ctx.input_pages.borrow_mut() =
+        Some((stem.to_string(), serde_json::Value::Array(raw_pages.clone())));
+
+    let mut heading_pages = raw_pages.clone();
+    let (mut prepared, mut final_pages, _log) =
+        docpost::postprocess::process_in_memory(&ctx, stem, &mut heading_pages, &visual);
+    docpost::annotators::annotate_identity(&raw_pages, &mut prepared, &mut final_pages);
+    docpost::annotators::annotate_integrity(&raw_pages, &mut prepared, &mut final_pages);
+    docpost::annotators::annotate_source_text_structure(
+        &raw_pages,
+        &mut prepared,
+        &mut final_pages,
+    );
+    docpost::tables_stage::apply(&ctx, &mut prepared, &mut final_pages)?;
+
+    let mut text_features: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut label_features: HashMap<String, serde_json::Value> = HashMap::new();
+    docpost::features::line_features(
+        &prepared,
+        &gray_fn,
+        &mut text_features,
+        &mut label_features,
+        Some(&measurements),
+    )?;
+    let mut visual_map = serde_json::Map::new();
+    for (k, v) in text_features {
+        visual_map.insert(k, v);
+    }
+    let mut labels_map = serde_json::Map::new();
+    for (k, v) in label_features {
+        labels_map.insert(k, v);
+    }
+    let _ = docpost::text_stage::process(
+        &ctx,
+        &mut prepared,
+        &mut final_pages,
+        &mut visual_map,
+        &mut labels_map,
+    );
+    let _ = docpost::extras::apply(&ctx, &raw_pages, &mut final_pages);
+    let rendered = docpost::renderer::render(&final_pages);
+    let (markdown_text, _repairs) = docpost::extras::markdown_repairs(&rendered, &ctx, true);
+
+    std::fs::create_dir_all(output_dir.join("imgs"))?;
+    {
+        use std::sync::LazyLock;
+        static RE_IMG_REF: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
+            fancy_regex::Regex::new(r"page(\d+)_(\d+)_(\d+)_(\d+)_(\d+)\.jpg").unwrap()
+        });
+        let mut seen: HashSet<String> = HashSet::new();
+        for caps in RE_IMG_REF.captures_iter(&markdown_text).filter_map(|c| c.ok()) {
+            let m = caps.get(0).unwrap();
+            let name = m.as_str().to_string();
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let pi: usize = caps.get(1).unwrap().as_str().parse().unwrap_or(0);
+            if pi == 0 || pi > pages.len() {
+                continue;
+            }
+            let (x1, y1, x2, y2): (i64, i64, i64, i64) = (
+                caps.get(2).unwrap().as_str().parse().unwrap_or(0),
+                caps.get(3).unwrap().as_str().parse().unwrap_or(0),
+                caps.get(4).unwrap().as_str().parse().unwrap_or(0),
+                caps.get(5).unwrap().as_str().parse().unwrap_or(0),
+            );
+            let img = &pages[pi - 1];
+            let (iw, ih) = (img.width() as f64, img.height() as f64);
+            let bx1 = (py_round(x1 as f64 / 1000.0 * iw) as i64).clamp(0, img.width() as i64);
+            let by1 = (py_round(y1 as f64 / 1000.0 * ih) as i64).clamp(0, img.height() as i64);
+            let bx2 = (py_round(x2 as f64 / 1000.0 * iw) as i64).clamp(0, img.width() as i64);
+            let by2 = (py_round(y2 as f64 / 1000.0 * ih) as i64).clamp(0, img.height() as i64);
+            if bx2 <= bx1 || by2 <= by1 {
+                continue;
+            }
+            let rgb = img.to_rgb8();
+            let crop = image::imageops::crop_imm(
+                &rgb,
+                bx1 as u32,
+                by1 as u32,
+                (bx2 - bx1) as u32,
+                (by2 - by1) as u32,
+            );
+            DynamicImage::ImageRgb8(crop.to_image())
+                .save(output_dir.join("imgs").join(&name))?;
+        }
+    }
+    let out_md = output_dir.join(format!("{stem}.md"));
+    std::fs::write(&out_md, &markdown_text)?;
+    Ok(out_md)
 }
 
 pub fn load_models(vlm_dir: &Path, layout_dir: &Path) -> Result<Models> {
