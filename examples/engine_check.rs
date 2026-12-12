@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use dockit_ocr::pipeline::docpost::features::GrayImage;
 use dockit_ocr::pipeline::docpost::{
-    annotators, math_boundaries, postprocess, tables_stage, text_stage, Ctx,
+    annotators, extras, math_boundaries, postprocess, renderer, tables_stage, text_stage, Ctx,
 };
 use serde_json::{json, Value};
 
@@ -76,6 +76,9 @@ fn main() {
     }
     let (text_log, gate_events, identity_events) =
         text_stage::process(&ctx, &mut prepared, &mut final_pages, &mut visual_map, &mut labels_map);
+    let extras_events = extras::apply(&ctx, &raw_pages, &mut final_pages);
+    let rendered = renderer::render(&final_pages);
+    let (markdown, repair_events) = extras::markdown_repairs(&rendered, &ctx, true);
 
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::write(
@@ -128,5 +131,21 @@ fn main() {
         serde_json::to_string_pretty(&Value::Array(identity_events)).unwrap(),
     )
     .unwrap();
+    std::fs::write(
+        out_dir.join("final_extras.json"),
+        serde_json::to_string_pretty(&Value::Array(final_pages.clone())).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        out_dir.join("extras_events.json"),
+        serde_json::to_string_pretty(&Value::Object(extras_events)).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        out_dir.join("repair_events.json"),
+        serde_json::to_string_pretty(&Value::Object(repair_events)).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(out_dir.join("markdown.md"), &markdown).unwrap();
     println!("engine_check done");
 }
