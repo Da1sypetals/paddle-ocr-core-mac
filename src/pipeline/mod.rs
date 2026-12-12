@@ -1,4 +1,5 @@
 pub mod blocks;
+pub mod docpost;
 pub mod layout_post;
 pub mod markdown;
 pub mod pdf;
@@ -312,6 +313,45 @@ pub fn run_pdf(
                 gid += 1;
             }
         }
+    }
+
+    if let Ok(dump_dir) = std::env::var("DOCKIT_DUMP_ENGINE_INPUT") {
+        let dump_path = Path::new(&dump_dir);
+        std::fs::create_dir_all(dump_path)?;
+        let mut pages_json: Vec<serde_json::Value> = Vec::new();
+        for (page_idx, fin) in pages_final.iter().enumerate() {
+            let page_img = &pages[page_idx];
+            let (pw, ph) = (page_img.width() as f64, page_img.height() as f64);
+            let mut blocks_json: Vec<serde_json::Value> = Vec::new();
+            for b in fin.iter() {
+                let norm = |v: i32, size: f64| -> i64 {
+                    ((v as f64) / size * 1000.0).round_ties_even() as i64
+                };
+                blocks_json.push(serde_json::json!({
+                    "block_label": b.label,
+                    "block_bbox": [
+                        norm(b.bbox[0], pw).clamp(0, 1000),
+                        norm(b.bbox[1], ph).clamp(0, 1000),
+                        norm(b.bbox[2], pw).clamp(0, 1000),
+                        norm(b.bbox[3], ph).clamp(0, 1000),
+                    ],
+                    "block_content": b.content,
+                }));
+            }
+            page_img.save(dump_path.join(format!("page_{page_idx}.png")))?;
+            pages_json.push(serde_json::json!({
+                "parsing_res_list": blocks_json,
+                "width": page_img.width(),
+                "height": page_img.height(),
+                "input_path": pdf_path.to_string_lossy(),
+                "page_index": page_idx,
+                "page_count": pages.len(),
+            }));
+        }
+        std::fs::write(
+            dump_path.join("pages.json"),
+            serde_json::to_string(&pages_json)?,
+        )?;
     }
 
     restructure::merge_tables_across_pages(&mut pages_final);

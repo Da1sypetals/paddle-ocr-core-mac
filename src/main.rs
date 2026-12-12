@@ -1,5 +1,5 @@
-mod models;
-mod pipeline;
+use dockit_ocr::models;
+use dockit_ocr::pipeline;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
