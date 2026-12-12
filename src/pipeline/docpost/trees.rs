@@ -87,6 +87,18 @@ fn tensor_u8(tensors: &HashMap<String, RawTensor>, key: &str) -> Result<Vec<u8>>
 }
 
 impl TreeClassifier {
+    pub fn classes_kind(&self) -> Vec<i64> {
+        self.classes.clone()
+    }
+
+    pub fn predict_proba_f32(&self, x: &[Vec<f32>]) -> Vec<Vec<f64>> {
+        let rows: Vec<Vec<f64>> = x
+            .iter()
+            .map(|r| r.iter().map(|&v| v as f64).collect())
+            .collect();
+        self.predict_proba(&rows)
+    }
+
     pub fn new(meta: &Value, tensors: &HashMap<String, RawTensor>) -> Result<Self> {
         let kind = meta["kind"].as_str().unwrap_or_default().to_string();
         let classes: Vec<i64> = meta["classes"]

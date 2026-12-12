@@ -1,9 +1,23 @@
+pub mod annotators;
 pub mod basic;
 pub mod block;
 pub mod fast_html;
 pub mod features;
+pub mod grammar;
+pub mod heading_features;
+pub mod heading_joint;
+pub mod heading_ml;
+pub mod heading_ml_features;
+pub mod heading_span;
+pub mod layout_context;
+pub mod math_boundaries;
 pub mod merge_table;
+pub mod narrative;
+pub mod postprocess;
+pub mod recover_headings;
+pub mod textutil;
 pub mod title_level;
+pub mod toc_anchors;
 pub mod trees;
 
 use std::cell::{Cell, RefCell};
@@ -165,6 +179,52 @@ impl Ctx {
         let pkg = Rc::new(load_portable_package(path)?);
         self.store.borrow_mut().insert(path.to_path_buf(), pkg.clone());
         Ok(pkg)
+    }
+
+    pub fn family_path(&self, family: &str) -> PathBuf {
+        self.models_dir.join(family)
+    }
+
+    pub fn has_stem(directory: &Path, stem: &str) -> bool {
+        directory.join(format!("{stem}.safetensors")).is_file()
+            && directory.join(format!("{stem}.json")).is_file()
+    }
+
+    /// doc_resources.heading_route：四族 final 齐全时用 final，否则 default_fold。
+    pub fn heading_route(&self) -> (String, String) {
+        let checks = [
+            ("headings", "fold-final"),
+            ("parents", "parent-fold-final"),
+            ("spans", "span-fold-final"),
+            ("graph", "graph-fold-final"),
+        ];
+        if checks
+            .iter()
+            .all(|(fam, stem)| Self::has_stem(&self.family_path(fam), stem))
+        {
+            return ("final".to_string(), "final_model".to_string());
+        }
+        (self.default_fold.to_string(), "default_fold".to_string())
+    }
+
+    /// doc_resources.fold：目录有 fold-final 时返回 final，否则 default_fold。
+    pub fn fold_for(&self, root: &Path) -> String {
+        if Self::has_stem(root, "fold-final") {
+            "final".to_string()
+        } else {
+            self.default_fold.to_string()
+        }
+    }
+
+    pub fn heading_stem(&self, family: &str, fold: &str) -> PathBuf {
+        let stem = match family {
+            "headings" => format!("fold-{fold}"),
+            "parents" => format!("parent-fold-{fold}"),
+            "spans" => format!("span-fold-{fold}"),
+            "graph" => format!("graph-fold-{fold}"),
+            _ => format!("fold-{fold}"),
+        };
+        self.family_path(family).join(format!("{stem}.safetensors"))
     }
 
     /// 对应 Python `readonly_soup(text, "html.parser")`。
