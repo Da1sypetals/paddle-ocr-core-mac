@@ -81,7 +81,8 @@ pub fn gather_imgs(page: &DynamicImage, boxes: &[DetBox]) -> Vec<DocImage> {
 }
 
 /// quad 模式裁剪：多边形外像素涂白（基线 CropByBoxes 的 fillPoly 路径）。
-/// 多边形点先截断为整数并减去裁剪原点；像素中心在多边形内判定保留。
+/// 多边形点先截断为整数并减去裁剪原点；填充采用 OpenCV fillPoly 的整数
+/// 扫描线规则：交点在整数行处计算，区间端点 ties-even 取整后两端包含。
 fn white_out_outside_quad(img: &mut DynamicImage, quad: &[f32; 8], origin_x: i32, origin_y: i32) {
     let pts: Vec<(f32, f32)> = (0..4)
         .map(|i| {
@@ -91,16 +92,36 @@ fn white_out_outside_quad(img: &mut DynamicImage, quad: &[f32; 8], origin_x: i32
             )
         })
         .collect();
-    let point_in = |px: f32, py: f32| -> bool {
-        let mut inside = false;
+    let (iw, ih) = (img.width() as i32, img.height() as i32);
+    let mut mask = vec![false; (iw * ih).max(0) as usize];
+    for yy in 0..ih {
+        let py = yy as f32;
+        let mut xs: Vec<f32> = Vec::new();
         for e in 0..4 {
             let (x1, y1) = pts[e];
             let (x2, y2) = pts[(e + 1) % 4];
-            if (y1 > py) != (y2 > py) && px < (x2 - x1) * (py - y1) / (y2 - y1) + x1 {
-                inside = !inside;
+            if y1 == y2 {
+                continue;
+            }
+            let (lo, hi) = if y1 < y2 { (y1, y2) } else { (y2, y1) };
+            if py >= lo && py < hi {
+                xs.push(x1 + (py - y1) * (x2 - x1) / (y2 - y1));
             }
         }
-        inside
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for pair in xs.chunks(2) {
+            if pair.len() < 2 {
+                break;
+            }
+            let xl = pair[0].round_ties_even() as i32;
+            let xr = pair[1].round_ties_even() as i32;
+            for xx in xl.max(0)..=xr.min(iw - 1) {
+                mask[(yy * iw + xx) as usize] = true;
+            }
+        }
+    }
+    let point_in = |x: u32, y: u32| -> bool {
+        mask.get((y * iw as u32 + x) as usize).copied().unwrap_or(false)
     };
     let (w, h) = (img.width(), img.height());
     let rgb = img.as_mut_rgb8();
@@ -108,7 +129,7 @@ fn white_out_outside_quad(img: &mut DynamicImage, quad: &[f32; 8], origin_x: i32
         Some(buf) => {
             for y in 0..h {
                 for x in 0..w {
-                    if !point_in(x as f32 + 0.5, y as f32 + 0.5) {
+                    if !point_in(x, y) {
                         *buf.get_pixel_mut(x, y) = Rgb([255, 255, 255]);
                     }
                 }
@@ -119,7 +140,7 @@ fn white_out_outside_quad(img: &mut DynamicImage, quad: &[f32; 8], origin_x: i32
             let mut buf = converted;
             for y in 0..h {
                 for x in 0..w {
-                    if !point_in(x as f32 + 0.5, y as f32 + 0.5) {
+                    if !point_in(x, y) {
                         *buf.get_pixel_mut(x, y) = Rgb([255, 255, 255]);
                     }
                 }
