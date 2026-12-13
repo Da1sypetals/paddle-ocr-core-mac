@@ -35,8 +35,6 @@ fn pairlines(a: &str, b: &str) -> String {
 pub fn apply(pre: &mut [Value], final_pages: &mut [Value]) -> Vec<Value> {
     let mut logs: Vec<Value> = Vec::new();
     for pi in 0..pre.len() {
-        let pw = pre[pi].get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let ph = pre[pi].get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let bs_snapshot: Vec<Value> = dblocks(&pre[pi]).to_vec();
         let mut used: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let body_lefts: Vec<f64> = bs_snapshot
@@ -45,7 +43,7 @@ pub fn apply(pre: &mut [Value], final_pages: &mut [Value]) -> Vec<Value> {
             .map(|b| dbbox(b)[0])
             .collect();
         let margin = body_lefts.iter().copied().fold(f64::INFINITY, f64::min);
-        let margin = if margin.is_infinite() { 0.0 } else { margin } / pw;
+        let margin = if margin.is_infinite() { 0.0 } else { margin } / 1000.0;
         for bi in 0..bs_snapshot.len() {
             let b = &bs_snapshot[bi];
             let s = py_trim(dcontent(b)).to_string();
@@ -69,14 +67,14 @@ pub fn apply(pre: &mut [Value], final_pages: &mut [Value]) -> Vec<Value> {
                 }
                 let ab = dbbox(a);
                 let bb_below = dbbox(&bs_snapshot[below]);
-                let gap = (bb_below[1] - ab[3]) / ph;
+                let gap = (bb_below[1] - ab[3]) / 1000.0;
                 let t = py_trim(dcontent(a)).to_string();
                 if t.is_empty() {
                     continue;
                 }
                 if RE_ATTR.is_match(&t).unwrap_or(false)
                     || t.chars().count() > 650
-                    || ab[0] / pw < margin + 0.025
+                    || ab[0] / 1000.0 < margin + 0.025
                     || gap > 0.065
                 {
                     break;

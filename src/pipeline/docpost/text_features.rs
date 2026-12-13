@@ -137,8 +137,6 @@ pub fn initialize(
             blocks.push(b.clone());
         }
         *dblocks_mut(&mut final_pages[pi]) = blocks;
-        let qw = final_pages[pi].get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let qh = final_pages[pi].get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
         for bi in 0..dblocks(&final_pages[pi]).len() {
             let b = &dblocks(&final_pages[pi])[bi];
             let lab = dlabel(b).to_string();
@@ -158,7 +156,8 @@ pub fn initialize(
                 continue;
             }
             let raw = dbbox(b);
-            let bbox = [raw[0] / qw, raw[1] / qh, raw[2] / qw, raw[3] / qh];
+            // 引擎输入框已归一化到 0..1000，节点框为 0..1 分数（不再除以页面像素尺寸）。
+            let bbox = [raw[0] / 1000.0, raw[1] / 1000.0, raw[2] / 1000.0, raw[3] / 1000.0];
             let vkey = b
                 .get("_visual_key")
                 .and_then(|v| v.as_str())

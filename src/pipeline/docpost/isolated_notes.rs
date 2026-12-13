@@ -14,7 +14,6 @@ static RE_NUMBERED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{1,2}/\s+
 pub fn apply(pre: &mut [Value], final_pages: &mut [Value], visual: &Map<String, Value>) -> Vec<Value> {
     let mut logs: Vec<Value> = Vec::new();
     for pi in 0..pre.len() {
-        let ph = pre[pi].get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let fonts: Vec<f64> = dblocks(&pre[pi])
             .iter()
             .enumerate()
@@ -42,12 +41,12 @@ pub fn apply(pre: &mut [Value], final_pages: &mut [Value], visual: &Map<String, 
                 .unwrap_or(0.0);
             let bx = dbbox(&a);
             let explicit = RE_EXPLICIT.is_match(&s).unwrap_or(false);
-            let numbered = RE_NUMBERED.is_match(&s).unwrap_or(false) && bx[1] / ph > 0.6;
+            let numbered = RE_NUMBERED.is_match(&s).unwrap_or(false) && bx[1] / 1000.0 > 0.6;
             let small = median != 0.0
                 && font != 0.0
                 && font < 0.79 * median
-                && bx[1] / ph > 0.68
-                && (bx[3] - bx[1]) / ph < 0.16;
+                && bx[1] / 1000.0 > 0.68
+                && (bx[3] - bx[1]) / 1000.0 < 0.16;
             let _ = small;
             if numbered || (explicit && median != 0.0 && font != 0.0 && font < 0.9 * median) {
                 obj_mut(&mut dblocks_mut(&mut pre[pi])[bi])

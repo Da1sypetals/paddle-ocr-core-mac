@@ -227,13 +227,11 @@ pub fn proposal(a: &Frag, b: &Frag, p_in: f64) -> (f64, Option<String>) {
                 return (0.998, Some("repeated_parallel_prose_columns".into()));
             }
         } else {
-            let pw = b.page_width.unwrap_or(1e9);
-            let ph = b.page_height.unwrap_or(1e9);
             let mut preceding = 0usize;
             for q in &b.before {
                 let bq = block_bbox(q);
-                let x = (bq[0] + bq[2]) / (2.0 * pw);
-                let bottom = bq[3] / ph;
+                let x = (bq[0] + bq[2]) / (2.0 * 1000.0);
+                let bottom = bq[3] / 1000.0;
                 if bb[0] <= x
                     && x <= bb[2]
                     && (0.0..0.15).contains(&(bb[1] - bottom))

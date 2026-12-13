@@ -20,8 +20,6 @@ pub fn prepare(ctx: &Ctx, pre: &mut [Value], final_pages: &mut [Value], mode: &s
     let mut logs: Vec<Value> = Vec::new();
     if matches!(mode, "captions" | "all") {
         for pi in 0..pre.len() {
-            let pw = pre[pi].get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let ph = pre[pi].get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let images: Vec<[f64; 4]> = dblocks(&pre[pi])
                 .iter()
                 .filter(|b| matches!(dlabel(b), "image" | "chart"))
@@ -40,14 +38,15 @@ pub fn prepare(ctx: &Ctx, pre: &mut [Value], final_pages: &mut [Value], mode: &s
                 }
                 let bx = dbbox(&a);
                 let (x, y, r, bot) = (bx[0], bx[1], bx[2], bx[3]);
+                // 块坐标已归一化到 0..1000：页面宽高比例换算为千分比单位。
                 let near = images.iter().any(|im| {
                     r - x < (im[2] - im[0]) * 0.72
-                        && im[0] - pw * 0.01 <= x
-                        && r <= im[2] + pw * 0.01
-                        && ((y - im[3]) / ph > -0.008
-                            && (y - im[3]) / ph < 0.017
-                            || (im[1] - bot) / ph > -0.008
-                                && (im[1] - bot) / ph < 0.012)
+                        && im[0] - 10.0 <= x
+                        && r <= im[2] + 10.0
+                        && ((y - im[3]) / 1000.0 > -0.008
+                            && (y - im[3]) / 1000.0 < 0.017
+                            || (im[1] - bot) / 1000.0 > -0.008
+                                && (im[1] - bot) / 1000.0 < 0.012)
                 });
                 if near {
                     for pages in [&mut *pre, &mut *final_pages] {
@@ -94,13 +93,8 @@ pub fn prepare(ctx: &Ctx, pre: &mut [Value], final_pages: &mut [Value], mode: &s
             if layout_text::new_item(ctx, &s) {
                 continue;
             }
-            let p = &pre[*pi];
-            let (pw, ph) = (
-                p.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                p.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            );
             let ab = dbbox(a);
-            let (ax, ay, ar, abot) = (ab[0] / pw, ab[1] / ph, ab[2] / pw, ab[3] / ph);
+            let (ax, ay, ar, abot) = (ab[0] / 1000.0, ab[1] / 1000.0, ab[2] / 1000.0, ab[3] / 1000.0);
             let mut good = false;
             for (t, source) in [(k.wrapping_sub(1), false), (k + 1, true)] {
                 if t >= flat.len() {
@@ -113,13 +107,8 @@ pub fn prepare(ctx: &Ctx, pre: &mut [Value], final_pages: &mut [Value], mode: &s
                 {
                     continue;
                 }
-                let q = &pre[*pj];
-                let (qw, qh) = (
-                    q.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    q.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                );
                 let bb = dbbox(b);
-                let (bx, by, br, bbot) = (bb[0] / qw, bb[1] / qh, bb[2] / qw, bb[3] / qh);
+                let (bx, by, br, bbot) = (bb[0] / 1000.0, bb[1] / 1000.0, bb[2] / 1000.0, bb[3] / 1000.0);
                 let x = py_trim(dcontent(b)).to_string();
                 let (sx, sy, _sr, sb) = if source { (ax, ay, ar, abot) } else { (bx, by, br, bbot) };
                 let (tx, ty, _tr, _tb) = if source { (bx, by, br, bbot) } else { (ax, ay, ar, abot) };

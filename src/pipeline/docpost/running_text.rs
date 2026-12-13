@@ -13,13 +13,11 @@ pub fn apply(pre: &mut [Value], final_pages: &mut [Value]) -> Vec<Value> {
     let mut groups: Vec<(String, Vec<(usize, usize, f64, f64)>)> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for pi in 0..pre.len() {
-        let pw = pre[pi].get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let ph = pre[pi].get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
         for (bi, b) in dblocks(&pre[pi]).iter().enumerate() {
             let s = py_trim(dcontent(b)).to_string();
             let lab = dlabel(b).to_string();
             let bx = dbbox(b);
-            let (x, y) = (bx[0] / pw, bx[1] / ph);
+            let (x, y) = (bx[0] / 1000.0, bx[1] / 1000.0);
             if !matches!(lab.as_str(), "text" | "paragraph_title" | "doc_title" | "figure_title")
                 || !(2..70).contains(&s.chars().count())
                 || !(y < 0.16 || y > 0.82)

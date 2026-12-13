@@ -430,13 +430,9 @@ pub fn apply(ctx: &Ctx, pages: &mut [Value], final_pages: &mut [Value]) -> Vec<V
             }
             let box_ = dbbox(&dblocks(&pages[pi])[bi]);
             let qb = dbbox(&dblocks(&pages[pi - 1])[pj]);
-            let w = pages[pi].get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let pw = pages[pi - 1].get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let ph = pages[pi].get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let prev_h = pages[pi - 1].get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if ((box_[2] - box_[0]) / w - (qb[2] - qb[0]) / pw).abs() > 0.08
-                || box_[1] / ph > 0.2
-                || qb[3] / prev_h < 0.8
+            if ((box_[2] - box_[0]) / 1000.0 - (qb[2] - qb[0]) / 1000.0).abs() > 0.08
+                || box_[1] / 1000.0 > 0.2
+                || qb[3] / 1000.0 < 0.8
             {
                 continue;
             }

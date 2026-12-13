@@ -75,10 +75,9 @@ pub fn apply(
     };
     let mut repeat: HashMap<String, usize> = HashMap::new();
     for p in pages {
-        let ph = p.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
         for b in dblocks(p) {
             if matches!(dlabel(b), "paragraph_title" | "doc_title")
-                && dbbox(b)[1] / ph < 0.16
+                && dbbox(b)[1] / 1000.0 < 0.16
             {
                 let k = RE_WS_DIGITS.replace_all(dcontent(b), "").into_owned();
                 *repeat.entry(k).or_insert(0) += 1;
@@ -90,9 +89,8 @@ pub fn apply(
         for (pi, bi, lab) in &visible[a.vindex + 1..b.vindex] {
             if lab == "paragraph_title" || lab == "doc_title" {
                 let p = &pages[*pi];
-                let ph = p.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let b0 = &dblocks(p)[*bi];
-                let y = dbbox(b0)[1] / ph;
+                let y = dbbox(b0)[1] / 1000.0;
                 let k = RE_WS_DIGITS.replace_all(dcontent(b0), "").into_owned();
                 if y < 0.16 && repeat.get(&k).copied().unwrap_or(0) >= 3 {
                     continue;

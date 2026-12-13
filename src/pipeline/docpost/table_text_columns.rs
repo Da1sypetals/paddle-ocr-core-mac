@@ -332,7 +332,7 @@ pub fn apply(ctx: &Ctx, pages: &mut [Value], final_pages: &mut [Value]) -> Vec<V
             ordered.sort_by(|a, b| {
                 let key = |ib: &(usize, Value)| {
                     (
-                        (dbbox(&ib.1)[1] / page_h.max(1.0) * 200.0).round_ties_even() as i64,
+                        (dbbox(&ib.1)[1] / 1000.0 * 200.0).round_ties_even() as i64,
                         dbbox(&ib.1)[0].to_bits(),
                         ib.0,
                     )

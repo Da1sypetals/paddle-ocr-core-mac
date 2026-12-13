@@ -119,9 +119,8 @@ pub fn apply(
                 let q = &pages[*pi];
                 let block = &dblocks(q)[*bi];
                 let raw = dbbox(block);
-                let qw = q.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let qh = q.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let (hx, hy, hr, hb) = (raw[0] / qw, raw[1] / qh, raw[2] / qw, raw[3] / qh);
+                // 块坐标已归一化到 0..1000，除以 1000 得分数，不再除以页面像素尺寸。
+                let (hx, hy, hr, hb) = (raw[0] / 1000.0, raw[1] / 1000.0, raw[2] / 1000.0, raw[3] / 1000.0);
                 let after_source = (hx - ax).abs() < 0.12 && hy >= ab - 0.01;
                 let before_dest = (hx - bx).abs() < 0.12 && hb <= by + 0.01;
                 let _ = hr;

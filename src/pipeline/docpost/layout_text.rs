@@ -536,7 +536,7 @@ pub fn repair_source(
             }
             let b = dblocks(&final_pages[pi])[bi].clone();
             let raw = dbbox(&b);
-            let (x, y, r, _bt) = (raw[0] / page_w, raw[1] / page_h, raw[2] / page_w, raw[3] / page_h);
+            let (x, y, r, _bt) = (raw[0] / 1000.0, raw[1] / 1000.0, raw[2] / 1000.0, raw[3] / 1000.0);
             let content = b.get("block_content").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if content.trim().chars().count() <= 2
                 && y < 0.15
