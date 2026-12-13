@@ -617,8 +617,13 @@ fn run_pdf_with_engine(
         b.global_group_id = gid;
         gid += 1;
     }
-    let (markdown_text, out_images) =
-        markdown::blocks_to_markdown(&all_blocks, first_page_width);
+    let (rendered, all_images) = markdown::blocks_to_markdown(&all_blocks, first_page_width);
+    // 与官方 unified 一致：渲染后做 markdown 修复，再按最终文本引用筛选图片。
+    let (markdown_text, _repairs) = docpost::extras::markdown_repairs(&rendered, &ctx, true);
+    let out_images: Vec<(String, DynamicImage)> = all_images
+        .into_iter()
+        .filter(|(p, _)| markdown_text.contains(p.as_str()))
+        .collect();
     Ok(PdfOutput {
         markdown: markdown_text,
         images: out_images,

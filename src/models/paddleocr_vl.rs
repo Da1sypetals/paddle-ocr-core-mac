@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use image::{imageops::FilterType, DynamicImage};
+use image::DynamicImage;
 use mlx_rs::{
     builder::Builder,
     error::Exception,
@@ -2797,18 +2797,19 @@ fn rope_index(
 }
 
 pub fn smart_resize(height: i32, width: i32, factor: i32, min_pixels: i32, max_pixels: i32) -> (i32, i32) {
+    // 与官方 Python round() 一致：ties-even 取整。
     let (mut h, mut w) = (height, width);
     if h < factor {
-        w = ((w * factor) as f32 / h as f32).round() as i32;
+        w = ((w * factor) as f32 / h as f32).round_ties_even() as i32;
         h = factor;
     }
     if w < factor {
-        h = ((h * factor) as f32 / w as f32).round() as i32;
+        h = ((h * factor) as f32 / w as f32).round_ties_even() as i32;
         w = factor;
     }
     assert!((h.max(w) as f32 / h.min(w) as f32) <= 200.0);
-    let mut h_bar = (h as f32 / factor as f32).round() as i32 * factor;
-    let mut w_bar = (w as f32 / factor as f32).round() as i32 * factor;
+    let mut h_bar = (h as f32 / factor as f32).round_ties_even() as i32 * factor;
+    let mut w_bar = (w as f32 / factor as f32).round_ties_even() as i32 * factor;
     if h_bar * w_bar > max_pixels {
         let beta = ((h * w) as f32 / max_pixels as f32).sqrt();
         h_bar = ((h as f32 / beta / factor as f32).floor() as i32) * factor;
@@ -2821,15 +2822,103 @@ pub fn smart_resize(height: i32, width: i32, factor: i32, min_pixels: i32, max_p
     (h_bar, w_bar)
 }
 
-/// CPU 预处理：CatmullRom 缩放并按 `[grid_h * grid_w, patch_h, patch_w, 3]` 展开归一化 f32，
-/// 可直接送入 ANE Vision 或通过 `cpu_patches_to_mlx` 转为 MLX 张量。
+/// Pillow BICUBIC 双三次缩放（A=-0.5，下采样加宽支撑并在界内归一化，
+/// 两趟之间 8 位取整），与官方服务端处理器的 PIL resize 行为一致。
+fn resize_pil_bicubic(src: &image::RgbImage, dst_w: u32, dst_h: u32) -> image::RgbImage {
+    fn kernel(t: f32) -> f32 {
+        const A: f32 = -0.5;
+        let at = t.abs();
+        if at <= 1.0 {
+            (A + 2.0) * at.powi(3) - (A + 3.0) * at.powi(2) + 1.0
+        } else if at < 2.0 {
+            A * at.powi(3) - 5.0 * A * at.powi(2) + 8.0 * A * at - 4.0 * A
+        } else {
+            0.0
+        }
+    }
+    fn taps(src_len: i32, dst_len: i32) -> Vec<(Vec<i32>, Vec<f32>)> {
+        let scale = src_len as f32 / dst_len as f32;
+        let fscale = scale.max(1.0);
+        let support = 2.0 * fscale;
+        (0..dst_len)
+            .map(|x| {
+                let center = (x as f32 + 0.5) * scale;
+                let xmin = ((center - support + 0.5).floor() as i32).max(0);
+                let xmax = ((center + support - 0.5).ceil() as i32).min(src_len);
+                let mut idx = Vec::new();
+                let mut wts = Vec::new();
+                let mut sum = 0.0f32;
+                for i in xmin..xmax {
+                    let w = kernel((i as f32 - center + 0.5) / fscale);
+                    idx.push(i);
+                    wts.push(w);
+                    sum += w;
+                }
+                if sum != 0.0 {
+                    for w in wts.iter_mut() {
+                        *w /= sum;
+                    }
+                }
+                (idx, wts)
+            })
+            .collect()
+    }
+    fn sat(v: f32) -> u8 {
+        v.round_ties_even().clamp(0.0, 255.0) as u8
+    }
+    let xt = taps(src.width() as i32, dst_w as i32);
+    let mut tmp = vec![0u8; (dst_w * src.height()) as usize * 3];
+    for y in 0..src.height() {
+        for (x, (idx, wts)) in xt.iter().enumerate() {
+            for c in 0..3 {
+                let mut acc = 0f32;
+                for (k, &i) in idx.iter().enumerate() {
+                    acc += wts[k] * src.get_pixel(i as u32, y)[c] as f32;
+                }
+                tmp[((y * dst_w + x as u32) * 3) as usize + c] = sat(acc);
+            }
+        }
+    }
+    let yt = taps(src.height() as i32, dst_h as i32);
+    let mut out = vec![0u8; (dst_w * dst_h) as usize * 3];
+    for (y, (idx, wts)) in yt.iter().enumerate() {
+        for x in 0..dst_w {
+            for c in 0..3 {
+                let mut acc = 0f32;
+                for (k, &i) in idx.iter().enumerate() {
+                    acc += wts[k] * tmp[((i as u32 * dst_w + x) * 3) as usize + c] as f32;
+                }
+                out[((y as u32 * dst_w + x) * 3) as usize + c] = sat(acc);
+            }
+        }
+    }
+    image::RgbImage::from_raw(dst_w, dst_h, out).unwrap_or_else(|| image::RgbImage::new(dst_w, dst_h))
+}
+
+/// 官方客户端以 PIL JPEG（默认质量 75）编码后由服务端解码，本地直喂像素
+/// 与 JPEG 往返像素不同；此处做一次同质量往返使视觉输入一致。
+fn jpeg_roundtrip(rgb: &image::RgbImage) -> image::RgbImage {
+    use std::io::Cursor;
+    let mut buf = Cursor::new(Vec::new());
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 75);
+    if enc.encode_image(rgb).is_err() {
+        return rgb.clone();
+    }
+    match image::load_from_memory(&buf.into_inner()) {
+        Ok(img) => img.to_rgb8(),
+        Err(_) => rgb.clone(),
+    }
+}
+
+/// CPU 预处理：JPEG 往返后 Pillow BICUBIC 缩放并按 `[grid_h * grid_w, patch_h, patch_w, 3]`
+/// 展开归一化 f32，可直接送入 ANE Vision 或通过 `cpu_patches_to_mlx` 转为 MLX 张量。
 pub fn preprocess_image_cpu(
     image: &DynamicImage,
     min_pixels: i32,
     max_pixels: i32,
     vision_config: &VisionConfig,
 ) -> CpuProcessedImage {
-    let rgb = image.to_rgb8();
+    let rgb = jpeg_roundtrip(&image.to_rgb8());
     let (width, height) = rgb.dimensions();
     let factor = vision_config.patch_size * vision_config.spatial_merge_size;
     let (resized_h, resized_w) = smart_resize(
@@ -2839,12 +2928,7 @@ pub fn preprocess_image_cpu(
         min_pixels,
         max_pixels,
     );
-    let resized = image::imageops::resize(
-        &rgb,
-        resized_w as u32,
-        resized_h as u32,
-        FilterType::CatmullRom,
-    );
+    let resized = resize_pil_bicubic(&rgb, resized_w as u32, resized_h as u32);
     let patch = vision_config.patch_size as usize;
     let grid_h = (resized_h as usize) / patch;
     let grid_w = (resized_w as usize) / patch;

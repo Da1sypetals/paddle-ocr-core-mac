@@ -25,7 +25,7 @@ pub struct OcrServiceConfig {
     pub use_ane: bool,
     /// 版面检测置信度阈值（默认 0.3，对应 PaddleOCR-VL-1.8 管线配置 LayoutDetection.threshold）。
     pub layout_threshold: f32,
-    /// VLM 最大生成 token 数（默认 4096）。
+    /// VLM 最大生成 token 数（默认 8192，对应官方 PADDLEOCR_VL_MAX_NEW_TOKENS）。
     pub max_new_tokens: usize,
     /// VLM 图像预处理最小像素数（默认 112896）。
     pub min_pixels: i32,
@@ -46,7 +46,7 @@ impl OcrServiceConfig {
             ane_cache_dir: None,
             use_ane: true,
             layout_threshold: 0.3,
-            max_new_tokens: 4096,
+            max_new_tokens: 8192,
             min_pixels: 112_896,
             max_pixels: 1_003_520,
         }
