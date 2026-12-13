@@ -19,6 +19,17 @@ fn global_pdfium() -> &'static Mutex<GlobalPdfium> {
     PDFIUM_SINGLETON.get_or_init(|| Mutex::new(GlobalPdfium(Pdfium::default())))
 }
 
+/// PDF 页数：与渲染共用同一个全局 Pdfium 绑定。
+/// Pdfium 绑定在单进程内只能初始化一次，外部调用方不得再自行初始化。
+pub fn pdf_page_count(path: &Path) -> Result<usize> {
+    let guard = global_pdfium().lock().unwrap();
+    let document = guard
+        .0
+        .load_pdf_from_file(path, None)
+        .with_context(|| format!("load pdf {path:?}"))?;
+    Ok(document.pages().len() as usize)
+}
+
 pub struct PdfRenderer;
 
 fn estimate_pixels(w_pt: f64, h_pt: f64, scale: f64) -> (u64, u64, u64) {
