@@ -114,8 +114,9 @@ pub fn describe(pages: &[Value]) -> Vec<PairRow> {
                 if RE_SENT_END.is_match(&s).unwrap_or(false) { 1.0 } else { 0.0 },
                 if s.ends_with(':') || s.ends_with('：') { 1.0 } else { 0.0 },
                 if s.ends_with(['-', ',', '，', ';', '；']) { 1.0 } else { 0.0 },
-                (s.chars().filter(|&ch| ch == '(' || ch == '（').count()
-                    - s.chars().filter(|&ch| ch == ')' || ch == '）').count()) as f32,
+                (s.chars().filter(|&ch| ch == '(' || ch == '（').count() as i64
+                    - s.chars().filter(|&ch| ch == ')' || ch == '）').count() as i64)
+                    as f32,
                 if RE_CONTACT.is_match(&s).unwrap_or(false) { 1.0 } else { 0.0 },
             ];
             features.extend(bx.iter().map(|&v| v as f32));

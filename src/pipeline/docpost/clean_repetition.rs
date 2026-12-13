@@ -78,7 +78,10 @@ pub fn apply(pre: &mut [Value], final_pages: &mut [Value]) -> Vec<Value> {
                     "kind": "decoding_loop",
                     "page": pi + 1,
                     "index": bi,
-                    "characters_removed": s.chars().count() - t.chars().count(),
+                    "characters_removed": s
+                        .chars()
+                        .count()
+                        .saturating_sub(t.chars().count()),
                 }));
             }
         }
