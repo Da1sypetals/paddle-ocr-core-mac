@@ -13,7 +13,10 @@ use anyhow::Result;
 use image::DynamicImage;
 
 use crate::models::layout_v4::LayoutV4Model;
-use crate::models::paddleocr_vl::{load_config, load_tokenizer, PaddleOcrVlModel};
+use crate::models::paddleocr_vl::{
+    load_config, load_tokenizer, smart_resize, spawn_ane_vision_pipeline, AneFeedQueue,
+    AneStreamTask, PaddleOcrVlModel,
+};
 use blocks::{construct_img_path, DocImage, PageBlock};
 use markdown::FinalBlock;
 
@@ -40,6 +43,13 @@ struct VlmEntry {
     content: String,
 }
 
+/// PDF 文档解析的内存输出结果（不强制写盘，供服务层直接返回或写盘）。
+pub struct PdfOutput {
+    pub markdown: String,
+    pub images: Vec<(String, DynamicImage)>,
+    pub page_count: usize,
+}
+
 pub fn run_pdf(
     pdf_path: &Path,
     output_dir: &Path,
@@ -50,56 +60,93 @@ pub fn run_pdf(
     renderer: &mut pdf::PdfRenderer,
     docpost_dir: &Path,
 ) -> Result<PathBuf> {
+    run_pdf_with_ane(
+        pdf_path,
+        output_dir,
+        layout,
+        vl_model,
+        vl_config,
+        tokenizer,
+        renderer,
+        docpost_dir,
+        None,
+        LAYOUT_THRESHOLD,
+        MAX_NEW_TOKENS,
+        DEFAULT_MIN_PIXELS,
+        DEFAULT_MAX_PIXELS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_pdf_with_ane(
+    pdf_path: &Path,
+    output_dir: &Path,
+    layout: &mut LayoutV4Model,
+    vl_model: &mut PaddleOcrVlModel,
+    vl_config: &crate::models::paddleocr_vl::ModelConfig,
+    tokenizer: &tokenizers::Tokenizer,
+    renderer: &mut pdf::PdfRenderer,
+    docpost_dir: &Path,
+    ane_vision: Option<&crate::ane::vision::AneVisionEngine>,
+    layout_threshold: f32,
+    max_new_tokens: usize,
+    min_pixels: i32,
+    max_pixels: i32,
+) -> Result<PathBuf> {
     let pages = renderer.render_pdf(pdf_path)?;
     let stem = pdf_path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "output".to_string());
+    let output = run_pages_in_memory(
+        &pages,
+        &stem,
+        &pdf_path.to_string_lossy(),
+        layout,
+        vl_model,
+        vl_config,
+        tokenizer,
+        docpost_dir,
+        ane_vision,
+        layout_threshold,
+        max_new_tokens,
+        min_pixels,
+        max_pixels,
+    )?;
+    write_pdf_output(&output, output_dir, &stem)
+}
 
-    // 版面检测 + 后处理 + gather_imgs（filter_overlap 之前）。
-    struct PagePrep {
-        det_boxes: Vec<crate::pipeline::layout_post::DetBox>,
-        imgs_in_doc: Vec<DocImage>,
-        uniform: bool,
-    }
-    let mut preps: Vec<PagePrep> = Vec::new();
-    let mut first_page_width = 0i32;
-    for (page_idx, page) in pages.iter().enumerate() {
-        let (w, h) = (page.width() as i32, page.height() as i32);
-        if page_idx == 0 {
-            first_page_width = w;
+pub fn write_pdf_output(output: &PdfOutput, output_dir: &Path, stem: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(output_dir)?;
+    for (rel_path, img) in &output.images {
+        let dest = output_dir.join(rel_path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        if is_uniform_image(page) {
-            preps.push(PagePrep {
-                det_boxes: Vec::new(),
-                imgs_in_doc: Vec::new(),
-                uniform: true,
-            });
-            continue;
-        }
-        let raw = layout.raw_boxes(page)?;
-        let id2label = &layout.config_id2label;
-        let det_boxes = crate::pipeline::layout_post::layout_postprocess_v4(
-            raw,
-            &|id| {
-                id2label
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| id.to_string())
-            },
-            w,
-            h,
-            LAYOUT_THRESHOLD,
-        );
-        let imgs_in_doc = blocks::gather_imgs(page, &det_boxes);
-        preps.push(PagePrep {
-            det_boxes,
-            imgs_in_doc,
-            uniform: false,
-        });
+        img.save(&dest)?;
     }
+    let out_md = output_dir.join(format!("{stem}.md"));
+    std::fs::write(&out_md, &output.markdown)?;
+    Ok(out_md)
+}
 
-    // 每页：filter_overlap → crop → merge → 收集 VLM 条目。
+#[allow(clippy::too_many_arguments)]
+pub fn run_pages_in_memory(
+    pages: &[DynamicImage],
+    stem: &str,
+    input_path_label: &str,
+    layout: &mut LayoutV4Model,
+    vl_model: &mut PaddleOcrVlModel,
+    vl_config: &crate::models::paddleocr_vl::ModelConfig,
+    tokenizer: &tokenizers::Tokenizer,
+    docpost_dir: &Path,
+    ane_vision: Option<&crate::ane::vision::AneVisionEngine>,
+    layout_threshold: f32,
+    max_new_tokens: usize,
+    min_pixels: i32,
+    max_pixels: i32,
+) -> Result<PdfOutput> {
+
     let image_labels: Vec<&str> = {
         let mut v: Vec<&str> = IMAGE_LABELS.to_vec();
         v.push("chart");
@@ -115,94 +162,183 @@ pub fn run_pdf(
     let mut non_merge_labels: Vec<&str> = image_labels.clone();
     non_merge_labels.push("table");
 
-    let mut page_blocks: Vec<Vec<PageBlock>> = Vec::new();
+    let mut page_blocks: Vec<Vec<PageBlock>> = Vec::with_capacity(pages.len());
+    let mut all_imgs_in_doc: Vec<DocImage> = Vec::new();
     let mut entries: Vec<VlmEntry> = Vec::new();
     let mut entry_index: HashMap<(usize, usize), usize> = HashMap::new();
     let mut drop_figures_set: HashSet<String> = HashSet::new();
+    let mut first_page_width = 0i32;
 
-    for (page_idx, page) in pages.iter().enumerate() {
-        let prep = &preps[page_idx];
-        if prep.uniform {
-            page_blocks.push(Vec::new());
-            continue;
-        }
-        let filtered = crate::pipeline::layout_post::filter_boxes(&prep.det_boxes);
-        let cropped = blocks::crop_by_boxes(page, &filtered);
-        let merged = blocks::merge_blocks(cropped, &non_merge_labels);
+    let factor = vl_config.vision_config.patch_size * vl_config.vision_config.spatial_merge_size;
+    let patch_size = vl_config.vision_config.patch_size;
+    let max_ane_patches = ane_vision.map(|a| a.max_patches()).unwrap_or(0);
 
-        let figures: Vec<(String, [i32; 4])> = prep
-            .imgs_in_doc
-            .iter()
-            .map(|d| (d.path.clone(), d.coordinate))
-            .collect();
+    // 将逐页 LayoutV4 检测与 3 级 ANE 视觉编码流水线完全重叠：
+    // 每检测完一页，立刻将本页非表格小块送入 ANE 后台线程编码，隐藏 Layout 与 CPU 缩放延迟。
+    let feed_q = std::sync::Arc::new(AneFeedQueue::new());
+    let mut deferred_ane_tables: Vec<AneStreamTask> = Vec::new();
+    let mut gpu_only_indices: Vec<usize> = Vec::new();
 
-        for (j, block) in merged.iter().enumerate() {
-            let Some(block_img) = &block.img else {
-                continue;
-            };
-            if image_labels.contains(&block.label.as_str()) {
-                continue;
-            }
-            let mut prompt = "OCR:".to_string();
-            let mut img_owned = block_img.clone();
-            let mut figure_token_map: HashMap<String, String> = HashMap::new();
-            if block.label == "table" {
-                prompt = "Table Recognition:".to_string();
-                let (new_img, token_map, drop_figs) =
-                    table::tokenize_figure_of_table(&img_owned, block.bbox, &figures);
-                img_owned = new_img;
-                figure_token_map = token_map;
-                for p in drop_figs {
-                    drop_figures_set.insert(p);
-                }
-            } else if block.label.contains("formula") && block.label != "formula_number" {
-                prompt = "Formula Recognition:".to_string();
-                let crop = table::crop_margin(&img_owned);
-                if crop.width() > 2 && crop.height() > 2 {
-                    img_owned = crop;
-                }
-            }
-            entry_index.insert((page_idx, j), entries.len());
-            tracing::debug!(
-                "entry page={} label={} bbox={:?}",
-                page_idx,
-                block.label,
-                block.bbox
+    std::thread::scope(|scope| -> Result<()> {
+        let (rx_ready, ane_handles) = if let Some(ane) = ane_vision {
+            let (rx, h) = spawn_ane_vision_pipeline(
+                scope,
+                ane,
+                std::sync::Arc::clone(&feed_q),
+                min_pixels,
+                max_pixels,
+                vl_config.vision_config.clone(),
             );
-            entries.push(VlmEntry {
-                page: page_idx,
-                block: j,
-                image: DynamicImage::ImageRgb8(img_owned.to_rgb8()),
-                prompt,
-                figure_token_map,
-                content: String::new(),
-            });
-        }
-        page_blocks.push(merged);
-    }
+            (Some(rx), Some(h))
+        } else {
+            (None, None)
+        };
 
-    // VL 识别（贪心、4096 tokens）：分批解码，权重读取在批内共享。
-    const VL_BATCH: usize = 32;
-    for chunk in entries.chunks_mut(VL_BATCH) {
-        let items: Vec<(&DynamicImage, &str, bool)> = chunk
+        let t_layout = std::time::Instant::now();
+        for (page_idx, page) in pages.iter().enumerate() {
+            let (w, h) = (page.width() as i32, page.height() as i32);
+            if page_idx == 0 {
+                first_page_width = w;
+            }
+            if is_uniform_image(page) {
+                page_blocks.push(Vec::new());
+                continue;
+            }
+            let raw = layout.raw_boxes(page)?;
+            let id2label = &layout.config_id2label;
+            let det_boxes = crate::pipeline::layout_post::layout_postprocess_v4(
+                raw,
+                &|id| {
+                    id2label
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_else(|| id.to_string())
+                },
+                w,
+                h,
+                layout_threshold,
+            );
+            let imgs_in_doc = blocks::gather_imgs(page, &det_boxes);
+            let filtered = crate::pipeline::layout_post::filter_boxes(&det_boxes);
+            let cropped = blocks::crop_by_boxes(page, &filtered);
+            let merged = blocks::merge_blocks(cropped, &non_merge_labels);
+
+            let figures: Vec<(String, [i32; 4])> = imgs_in_doc
+                .iter()
+                .map(|d| (d.path.clone(), d.coordinate))
+                .collect();
+            all_imgs_in_doc.extend(imgs_in_doc);
+
+            for (j, block) in merged.iter().enumerate() {
+                let Some(block_img) = &block.img else {
+                    continue;
+                };
+                if image_labels.contains(&block.label.as_str()) {
+                    continue;
+                }
+                let mut prompt = "OCR:".to_string();
+                let mut img_owned = block_img.clone();
+                let mut figure_token_map: HashMap<String, String> = HashMap::new();
+                let is_table = block.label == "table";
+                if is_table {
+                    prompt = "Table Recognition:".to_string();
+                    let (new_img, token_map, drop_figs) =
+                        table::tokenize_figure_of_table(&img_owned, block.bbox, &figures);
+                    img_owned = new_img;
+                    figure_token_map = token_map;
+                    for p in drop_figs {
+                        drop_figures_set.insert(p);
+                    }
+                } else if block.label.contains("formula") && block.label != "formula_number" {
+                    prompt = "Formula Recognition:".to_string();
+                    let crop = table::crop_margin(&img_owned);
+                    if crop.width() > 2 && crop.height() > 2 {
+                        img_owned = crop;
+                    }
+                }
+                let idx = entries.len();
+                let rgb_img = DynamicImage::ImageRgb8(img_owned.to_rgb8());
+                let (rh, rw) = smart_resize(
+                    rgb_img.height() as i32,
+                    rgb_img.width() as i32,
+                    factor,
+                    min_pixels,
+                    max_pixels,
+                );
+                let np = (rh / patch_size) * (rw / patch_size);
+                if ane_vision.is_some() && (np as usize) <= max_ane_patches {
+                    let task = AneStreamTask {
+                        idx,
+                        image: rgb_img.clone(),
+                        is_table,
+                        n_patches: np,
+                    };
+                    if is_table {
+                        deferred_ane_tables.push(task);
+                    } else {
+                        feed_q.push(task);
+                    }
+                } else {
+                    gpu_only_indices.push(idx);
+                }
+
+                entry_index.insert((page_idx, j), idx);
+                tracing::debug!(
+                    "entry page={} label={} bbox={:?}",
+                    page_idx,
+                    block.label,
+                    block.bbox
+                );
+                entries.push(VlmEntry {
+                    page: page_idx,
+                    block: j,
+                    image: rgb_img,
+                    prompt,
+                    figure_token_map,
+                    content: String::new(),
+                });
+            }
+            page_blocks.push(merged);
+        }
+        for t in deferred_ane_tables.drain(..) {
+            feed_q.push(t);
+        }
+        feed_q.seal_and_sort();
+        tracing::info!(
+            "逐页 LayoutV4 完成: pages={} entries={} 用时 {:.2}s (ANE 已同步预热)",
+            pages.len(),
+            entries.len(),
+            t_layout.elapsed().as_secs_f32()
+        );
+
+        let items: Vec<(&DynamicImage, &str, bool)> = entries
             .iter()
             .map(|e| {
                 let is_table = page_blocks[e.page][e.block].label == "table";
                 (&e.image, e.prompt.as_str(), !is_table)
             })
             .collect();
-        let texts = vl_model.generate_batch(
+        let texts = vl_model.generate_batch_consume_stream(
             &items,
-            MAX_NEW_TOKENS,
-            DEFAULT_MIN_PIXELS,
-            DEFAULT_MAX_PIXELS,
+            gpu_only_indices,
+            if ane_vision.is_some() {
+                Some(std::sync::Arc::clone(&feed_q))
+            } else {
+                None
+            },
+            rx_ready,
+            ane_handles,
+            max_new_tokens,
+            min_pixels,
+            max_pixels,
             vl_config,
             tokenizer,
         )?;
-        for (e, text) in chunk.iter_mut().zip(texts) {
+        for (e, text) in entries.iter_mut().zip(texts) {
             e.content = text;
         }
-    }
+        Ok(())
+    })?;
 
     // 组装每页解析结果。
     let mut pages_final: Vec<Vec<FinalBlock>> = Vec::new();
@@ -344,7 +480,7 @@ pub fn run_pdf(
                 "parsing_res_list": blocks_json,
                 "width": page_img.width(),
                 "height": page_img.height(),
-                "input_path": pdf_path.to_string_lossy(),
+                "input_path": input_path_label,
                 "page_index": page_idx,
                 "page_count": pages.len(),
             }));
@@ -358,10 +494,9 @@ pub fn run_pdf(
     // 多页文档且模型包可用时走 doc_postprocess 引擎（与官方 restructure_pages 等价）。
     if pages_final.len() > 1 && docpost_dir.join("bundle.json").exists() {
         return run_pdf_with_engine(
-            pdf_path,
-            output_dir,
-            &stem,
-            &pages,
+            input_path_label,
+            stem,
+            pages,
             &pages_final,
             docpost_dir,
         );
@@ -381,29 +516,21 @@ pub fn run_pdf(
             .enumerate()
             .map(|(i, (p, _))| (p.clone(), i))
             .collect();
-        for prep in &preps {
-            for doc_img in &prep.imgs_in_doc {
-                if let Some(&i) = by_path.get(&doc_img.path) {
-                    markdown_images[i].1 = doc_img.img.clone();
-                } else if seen.insert(doc_img.path.clone()) {
-                    by_path.insert(doc_img.path.clone(), markdown_images.len());
-                    markdown_images.push((doc_img.path.clone(), doc_img.img.clone()));
-                }
+        for doc_img in &all_imgs_in_doc {
+            if let Some(&i) = by_path.get(&doc_img.path) {
+                markdown_images[i].1 = doc_img.img.clone();
+            } else if seen.insert(doc_img.path.clone()) {
+                by_path.insert(doc_img.path.clone(), markdown_images.len());
+                markdown_images.push((doc_img.path.clone(), doc_img.img.clone()));
             }
         }
     }
 
-    std::fs::create_dir_all(output_dir)?;
-    for (path, img) in &markdown_images {
-        let dest = output_dir.join(path);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        img.save(&dest)?;
-    }
-    let out_md = output_dir.join(format!("{stem}.md"));
-    std::fs::write(&out_md, &markdown_text)?;
-    Ok(out_md)
+    Ok(PdfOutput {
+        markdown: markdown_text,
+        images: markdown_images,
+        page_count: pages.len(),
+    })
 }
 
 pub struct Models {
@@ -414,13 +541,12 @@ pub struct Models {
 }
 
 fn run_pdf_with_engine(
-    pdf_path: &Path,
-    output_dir: &Path,
+    input_path_label: &str,
     stem: &str,
     pages: &[DynamicImage],
     pages_final: &[Vec<FinalBlock>],
     docpost_dir: &Path,
-) -> Result<PathBuf> {
+) -> Result<PdfOutput> {
     use docpost::features::GrayImage;
     use docpost::textutil::py_round;
     use serde_json::json;
@@ -466,7 +592,7 @@ fn run_pdf_with_engine(
             "width": page_img.width(),
             "height": page_img.height(),
             "model_settings": model_settings.clone(),
-            "input_path": pdf_path.to_string_lossy(),
+            "input_path": input_path_label,
             "page_index": page_idx,
             "page_count": pages_final.len(),
         }));
@@ -534,7 +660,7 @@ fn run_pdf_with_engine(
     let rendered = docpost::renderer::render(&final_pages);
     let (markdown_text, _repairs) = docpost::extras::markdown_repairs(&rendered, &ctx, true);
 
-    std::fs::create_dir_all(output_dir.join("imgs"))?;
+    let mut out_images: Vec<(String, DynamicImage)> = Vec::new();
     {
         use std::sync::LazyLock;
         static RE_IMG_REF: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
@@ -574,13 +700,14 @@ fn run_pdf_with_engine(
                 (bx2 - bx1) as u32,
                 (by2 - by1) as u32,
             );
-            DynamicImage::ImageRgb8(crop.to_image())
-                .save(output_dir.join("imgs").join(&name))?;
+            out_images.push((format!("imgs/{name}"), DynamicImage::ImageRgb8(crop.to_image())));
         }
     }
-    let out_md = output_dir.join(format!("{stem}.md"));
-    std::fs::write(&out_md, &markdown_text)?;
-    Ok(out_md)
+    Ok(PdfOutput {
+        markdown: markdown_text,
+        images: out_images,
+        page_count: pages.len(),
+    })
 }
 
 pub fn load_models(vlm_dir: &Path, layout_dir: &Path) -> Result<Models> {
