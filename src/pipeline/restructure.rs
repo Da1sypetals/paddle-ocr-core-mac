@@ -305,46 +305,14 @@ fn special_keyword(content: &str) -> Option<i32> {
 }
 
 /// 一维 KMeans：高度映射到等级 1..k（中心按降序）。
+/// 与官方 cluster_global_heights 一致：sklearn KMeans(random_state=42)
+/// 单次运行，复用 doc_postprocess 引擎侧的同名复刻实现。
 fn cluster_heights(heights: &[i32]) -> HashMap<i32, i32> {
-    let mut uniq: Vec<i32> = heights.to_vec();
-    uniq.sort();
-    uniq.dedup();
-    if uniq.is_empty() {
-        return HashMap::new();
-    }
-    let k = 4usize.min(uniq.len());
-
-    use linfa::traits::Fit;
-    use linfa_clustering::KMeans;
-    use ndarray::Array2;
-
-    let data: Vec<f64> = heights.iter().map(|&h| h as f64).collect();
-    let observations = Array2::from_shape_vec((data.len(), 1), data).expect("观测矩阵");
-    let dataset = linfa::DatasetBase::from(observations);
-    let model = KMeans::params(k).fit(&dataset).expect("KMeans 拟合");
-    let centers = model.centroids();
-    let center_vals: Vec<f64> = (0..k).map(|i| centers[[i, 0]]).collect();
-
-    let mut order: Vec<usize> = (0..k).collect();
-    order.sort_by(|&a, &b| center_vals[b].partial_cmp(&center_vals[a]).unwrap());
-    let mut level_of_center = vec![0i32; k];
-    for (rank, &ci) in order.iter().enumerate() {
-        level_of_center[ci] = rank as i32 + 1;
-    }
-    let mut mapping = HashMap::new();
-    for &h in &uniq {
-        let mut best = 0;
-        let mut best_d = f64::INFINITY;
-        for (ci, &c) in center_vals.iter().enumerate() {
-            let d = (h as f64 - c).abs();
-            if d < best_d {
-                best_d = d;
-                best = ci;
-            }
-        }
-        mapping.insert(h, level_of_center[best]);
-    }
-    mapping
+    let values: Vec<i64> = heights.iter().map(|&h| h as i64).collect();
+    crate::pipeline::docpost::title_level::cluster_global_heights(&values)
+        .into_iter()
+        .map(|(h, l)| (h as i32, l as i32))
+        .collect()
 }
 
 struct TitleEntry {

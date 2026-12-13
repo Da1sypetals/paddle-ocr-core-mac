@@ -151,86 +151,173 @@ impl Mt19937 {
     }
 }
 
-/// sklearn KMeans 一维复刻（k-means++ 单次运行 + Lloyd）。
+/// sklearn KMeans(n_clusters=k, random_state=42, n_init="auto") 一维复刻：
+/// k-means++ 初始化（首中心为均匀分布的 choice，后续每步抽 2+int(ln(k))
+/// 个候选并贪心选势最小者）+ Lloyd 迭代（含严格收敛判定与空簇重定位），
+/// 随机数流与 numpy RandomState(42) 一致。
 fn sklearn_kmeans_1d(values: &[f64], k: usize) -> Vec<f64> {
     let n = values.len();
     let mut rng = Mt19937::new(42);
-    let mut centers: Vec<f64> = Vec::with_capacity(k);
-    let first = rng.randint(n);
-    centers.push(values[first]);
+    // 首中心：RandomState.choice(n, p=均匀) 即 cdf 的 searchsorted(side='right')。
+    let p = 1.0 / n as f64;
+    let mut cdf = vec![0.0f64; n];
+    let mut acc = 0.0f64;
+    for i in 0..n {
+        acc += p;
+        cdf[i] = acc;
+    }
+    let last = cdf[n - 1];
+    for v in cdf.iter_mut() {
+        *v /= last;
+    }
+    let u = rng.random_sample();
+    let first = cdf.iter().filter(|&&c| c <= u).count().min(n - 1);
+    let mut centers: Vec<f64> = vec![values[first]];
     let mut closest: Vec<f64> = values.iter().map(|&x| (x - centers[0]).powi(2)).collect();
+    let n_trials = 2 + (k as f64).ln() as usize;
+    // sklearn 的 k-means++ 以 CHUNK_SIZE=256 分块汇总势并抽取候选。
+    const CHUNK: usize = 256;
     for _ in 1..k {
-        let total: f64 = closest.iter().sum();
-        let r = rng.random_sample();
-        let mut cumulative = 0.0f64;
-        let mut chosen = n - 1;
-        for (i, &d) in closest.iter().enumerate() {
-            cumulative += d / total;
-            if cumulative >= r {
-                chosen = i;
-                break;
+        let mut chunk_cum: Vec<f64> = Vec::new();
+        let mut run = 0.0f64;
+        for chunk in closest.chunks(CHUNK) {
+            run += chunk.iter().sum::<f64>();
+            chunk_cum.push(run);
+        }
+        let total = *chunk_cum.last().unwrap_or(&0.0);
+        let mut best_cand = 0usize;
+        let mut best_pot = f64::INFINITY;
+        for _ in 0..n_trials {
+            let rp = rng.random_sample() * total;
+            // 首个累积势达到 rp 的分块（二分查找，累积值 < rp 时右移）。
+            let mut lo = 0usize;
+            let mut hi = chunk_cum.len() - 1;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if chunk_cum[mid] < rp {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let chunk_idx = lo;
+            let rp_local = rp
+                - if chunk_idx > 0 {
+                    chunk_cum[chunk_idx - 1]
+                } else {
+                    0.0
+                };
+            let start = chunk_idx * CHUNK;
+            let end = (start + CHUNK).min(n);
+            let mut cand = start;
+            let mut cum = 0.0f64;
+            for i in start..end {
+                if closest[i] > 0.0 {
+                    cand = i;
+                    cum += closest[i];
+                    if cum >= rp_local {
+                        break;
+                    }
+                }
+            }
+            let cv = values[cand];
+            let pot: f64 = (0..n)
+                .map(|i| closest[i].min((values[i] - cv).powi(2)))
+                .sum();
+            if pot < best_pot {
+                best_pot = pot;
+                best_cand = cand;
             }
         }
-        // searchsorted(cumprod, r, side=left)
-        centers.push(values[chosen]);
+        centers.push(values[best_cand]);
+        let c_new = *centers.last().unwrap();
         for i in 0..n {
-            let nd = (values[i] - centers[centers.len() - 1]).powi(2);
+            let nd = (values[i] - c_new).powi(2);
             if nd < closest[i] {
                 closest[i] = nd;
             }
         }
     }
-    // Lloyd 迭代。
-    loop {
-        let mut labels = vec![0usize; n];
-        let mut dist_to_own = vec![0.0f64; n];
+    // Lloyd 迭代：与 sklearn _kmeans_single_lloyd 的收敛与空簇处理一致。
+    let mean = values.iter().sum::<f64>() / n as f64;
+    let var = values
+        .iter()
+        .map(|&x| (x - mean).powi(2))
+        .sum::<f64>()
+        / n as f64;
+    let tol = var * 1e-4;
+    let mut labels_old = vec![-1i32; n];
+    for _ in 0..300 {
+        let mut labels = vec![0i32; n];
         for i in 0..n {
+            let x = values[i];
             let mut best = 0usize;
             let mut best_d = f64::INFINITY;
             for (ci, &c) in centers.iter().enumerate() {
-                let d = (values[i] - c).abs();
+                // sklearn 稠密路径以 ||c||^2 - 2*x*c 形式计算平方距离参与比较。
+                let d = c * c - 2.0 * x * c;
                 if d < best_d {
                     best_d = d;
                     best = ci;
                 }
             }
-            labels[i] = best;
-            dist_to_own[i] = best_d;
+            labels[i] = best as i32;
         }
-        let mut new_centers = centers.clone();
-        let mut counts = vec![0usize; k];
         let mut sums = vec![0.0f64; k];
+        let mut counts = vec![0i64; k];
         for i in 0..n {
-            counts[labels[i]] += 1;
-            sums[labels[i]] += values[i];
+            sums[labels[i] as usize] += values[i];
+            counts[labels[i] as usize] += 1;
         }
+        // 空簇重定位：把距所属旧中心最远的样本逐个移入空簇。
+        let empty: Vec<usize> = (0..k).filter(|&c| counts[c] == 0).collect();
+        if !empty.is_empty() {
+            let dists_old: Vec<f64> = (0..n)
+                .map(|i| (values[i] - centers[labels[i] as usize]).powi(2))
+                .collect();
+            if dists_old.iter().cloned().fold(0.0f64, f64::max) > 0.0 {
+                let mut order: Vec<usize> = (0..n).collect();
+                order.sort_by(|&a, &b| {
+                    dists_old[b]
+                        .partial_cmp(&dists_old[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for (idx_pos, &c) in empty.iter().enumerate() {
+                    let far = order[idx_pos];
+                    let old = labels[far] as usize;
+                    sums[old] -= values[far];
+                    sums[c] = values[far];
+                    counts[old] -= 1;
+                    counts[c] = 1;
+                }
+            }
+        }
+        // 权重为 0 的簇取权重最大簇的就地中心值（顺序与 sklearn 一致）。
+        let mut argmax_w = 0usize;
+        for c in 1..k {
+            if counts[c] > counts[argmax_w] {
+                argmax_w = c;
+            }
+        }
+        let mut new_centers = sums;
         for c in 0..k {
             if counts[c] > 0 {
-                new_centers[c] = sums[c] / counts[c] as f64;
+                new_centers[c] /= counts[c] as f64;
+            } else {
+                new_centers[c] = new_centers[argmax_w];
             }
         }
-        // 空簇：重定位到距所属中心最远的样本。
-        let mut farthest = 0usize;
-        for i in 0..n {
-            if dist_to_own[i] > dist_to_own[farthest] {
-                farthest = i;
-            }
-        }
-        for c in 0..k {
-            if counts[c] == 0 {
-                new_centers[c] = values[farthest];
-            }
-        }
-        let shift: f64 = new_centers
+        let strict = labels == labels_old;
+        let shift_tot: f64 = new_centers
             .iter()
             .zip(centers.iter())
             .map(|(a, b)| (a - b) * (a - b))
-            .sum::<f64>()
-            .sqrt();
+            .sum();
         centers = new_centers;
-        if shift <= 1e-4 {
+        if strict || shift_tot <= tol {
             break;
         }
+        labels_old = labels;
     }
     centers
 }
