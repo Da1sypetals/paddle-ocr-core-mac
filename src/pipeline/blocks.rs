@@ -25,7 +25,7 @@ pub fn construct_img_path(label: &str, coordinate: &[i32; 4]) -> String {
     )
 }
 
-fn crop_region(
+pub fn crop_region(
     img: &DynamicImage,
     x_min: i32,
     y_min: i32,

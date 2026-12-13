@@ -559,52 +559,66 @@ fn run_pdf_with_engine(
         &mut labels_map,
     );
     let _ = docpost::extras::apply(&ctx, &raw_pages, &mut final_pages);
-    let rendered = docpost::renderer::render(&final_pages);
-    let (markdown_text, _repairs) = docpost::extras::markdown_repairs(&rendered, &ctx, true);
-
-    let mut out_images: Vec<(String, DynamicImage)> = Vec::new();
-    {
-        use std::sync::LazyLock;
-        static RE_IMG_REF: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
-            fancy_regex::Regex::new(r"page(\d+)_(\d+)_(\d+)_(\d+)_(\d+)\.jpg").unwrap()
-        });
-        let mut seen: HashSet<String> = HashSet::new();
-        for caps in RE_IMG_REF.captures_iter(&markdown_text).filter_map(|c| c.ok()) {
-            let m = caps.get(0).unwrap();
-            let name = m.as_str().to_string();
-            if !seen.insert(name.clone()) {
-                continue;
+    // 与官方 _build_postprocessed_page_results 一致：引擎输出块（归一化坐标）
+    // 转回像素坐标，图片优先复用基础路径裁剪（键：label + 像素框），未命中且为
+    // 图片类块时从原页图像按引擎框裁剪；最后走基础格式化（居中 div、宽度
+    // 百分比、img_in_ 命名），不再用引擎渲染器的 pageN_ 裸引用格式。
+    let first_page_width = pages.first().map(|p| p.width() as i32).unwrap_or(0);
+    let mut all_blocks: Vec<FinalBlock> = Vec::new();
+    for (page_idx, fin) in final_pages.iter().enumerate() {
+        let page_img = &pages[page_idx];
+        let (iw, ih) = (page_img.width() as f64, page_img.height() as f64);
+        let mut basic_images: HashMap<(String, [i32; 4]), (String, DynamicImage)> =
+            HashMap::new();
+        for b in &pages_final[page_idx] {
+            if let (Some(p), Some(im)) = (&b.image_path, &b.image) {
+                basic_images
+                    .entry((b.label.clone(), b.bbox))
+                    .or_insert_with(|| (p.clone(), im.clone()));
             }
-            let pi: usize = caps.get(1).unwrap().as_str().parse().unwrap_or(0);
-            if pi == 0 || pi > pages.len() {
-                continue;
+        }
+        for b in docpost::text_features::dblocks(fin) {
+            let label = docpost::text_features::dlabel(b).to_string();
+            let nb = docpost::text_features::dbbox(b);
+            let bbox = [
+                (py_round(nb[0] / 1000.0 * iw) as i64).clamp(0, page_img.width() as i64) as i32,
+                (py_round(nb[1] / 1000.0 * ih) as i64).clamp(0, page_img.height() as i64) as i32,
+                (py_round(nb[2] / 1000.0 * iw) as i64).clamp(0, page_img.width() as i64) as i32,
+                (py_round(nb[3] / 1000.0 * ih) as i64).clamp(0, page_img.height() as i64) as i32,
+            ];
+            let (mut image_path, mut image) = (None, None);
+            if let Some((p, im)) = basic_images.get(&(label.clone(), bbox)) {
+                image_path = Some(p.clone());
+                image = Some(im.clone());
+            } else if matches!(label.as_str(), "image" | "seal" | "chart") {
+                image_path = Some(construct_img_path(&label, &bbox));
+                image = blocks::crop_region(page_img, bbox[0], bbox[1], bbox[2], bbox[3]);
             }
-            let (x1, y1, x2, y2): (i64, i64, i64, i64) = (
-                caps.get(2).unwrap().as_str().parse().unwrap_or(0),
-                caps.get(3).unwrap().as_str().parse().unwrap_or(0),
-                caps.get(4).unwrap().as_str().parse().unwrap_or(0),
-                caps.get(5).unwrap().as_str().parse().unwrap_or(0),
-            );
-            let img = &pages[pi - 1];
-            let (iw, ih) = (img.width() as f64, img.height() as f64);
-            let bx1 = (py_round(x1 as f64 / 1000.0 * iw) as i64).clamp(0, img.width() as i64);
-            let by1 = (py_round(y1 as f64 / 1000.0 * ih) as i64).clamp(0, img.height() as i64);
-            let bx2 = (py_round(x2 as f64 / 1000.0 * iw) as i64).clamp(0, img.width() as i64);
-            let by2 = (py_round(y2 as f64 / 1000.0 * ih) as i64).clamp(0, img.height() as i64);
-            if bx2 <= bx1 || by2 <= by1 {
-                continue;
-            }
-            let rgb = img.to_rgb8();
-            let crop = image::imageops::crop_imm(
-                &rgb,
-                bx1 as u32,
-                by1 as u32,
-                (bx2 - bx1) as u32,
-                (by2 - by1) as u32,
-            );
-            out_images.push((format!("imgs/{name}"), DynamicImage::ImageRgb8(crop.to_image())));
+            let title_level = b
+                .get("title_level")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32);
+            all_blocks.push(FinalBlock {
+                label,
+                bbox,
+                content: docpost::text_features::dcontent(b).to_string(),
+                image_path,
+                image,
+                title_level,
+                group_id: None,
+                global_block_id: 0,
+                global_group_id: 0,
+            });
         }
     }
+    let mut gid = 0usize;
+    for b in all_blocks.iter_mut() {
+        b.global_block_id = gid;
+        b.global_group_id = gid;
+        gid += 1;
+    }
+    let (markdown_text, out_images) =
+        markdown::blocks_to_markdown(&all_blocks, first_page_width);
     Ok(PdfOutput {
         markdown: markdown_text,
         images: out_images,
