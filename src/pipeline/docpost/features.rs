@@ -218,14 +218,15 @@ fn median_i64(mut values: Vec<i64>) -> f64 {
 /// 对应 `_line_spans`。
 fn line_spans(img: &GrayImage) -> Option<Vec<(usize, usize)>> {
     let (w, h) = (img.w, img.h);
-    let min_count = (w as f64 * 0.003).max(2.0) as i64;
+    // 官方 profile 为整数计数与浮点阈值比较（w*0.003>2 时等效于 ≥3），不可截断为 int。
+    let min_count = (w as f64 * 0.003).max(2.0);
     let mut rows: Vec<i64> = Vec::new();
     for y in 0..h {
         let mut s: i64 = 0;
         for x in 0..w {
             s += img.px[y * w + x] as i64;
         }
-        if s >= min_count {
+        if s as f64 >= min_count {
             rows.push(y as i64);
         }
     }
