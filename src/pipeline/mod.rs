@@ -14,17 +14,12 @@ use image::DynamicImage;
 
 use crate::models::layout_v4::LayoutV4Model;
 use crate::models::paddleocr_vl::{
-    load_config, load_tokenizer, smart_resize, spawn_ane_vision_pipeline, AneFeedQueue,
-    AneStreamTask, PaddleOcrVlModel,
+    smart_resize, spawn_ane_vision_pipeline, AneFeedQueue, AneStreamTask, PaddleOcrVlModel,
 };
 use blocks::{construct_img_path, DocImage, PageBlock};
 use markdown::FinalBlock;
 
 const IMAGE_LABELS: &[&str] = &["image", "header_image", "footer_image"];
-const LAYOUT_THRESHOLD: f32 = 0.5;
-const MAX_NEW_TOKENS: usize = 4096;
-const DEFAULT_MIN_PIXELS: i32 = 112896;
-const DEFAULT_MAX_PIXELS: i32 = 1003520;
 
 fn is_uniform_image(img: &DynamicImage) -> bool {
     let rgb = img.to_rgb8();
@@ -48,72 +43,6 @@ pub struct PdfOutput {
     pub markdown: String,
     pub images: Vec<(String, DynamicImage)>,
     pub page_count: usize,
-}
-
-pub fn run_pdf(
-    pdf_path: &Path,
-    output_dir: &Path,
-    layout: &mut LayoutV4Model,
-    vl_model: &mut PaddleOcrVlModel,
-    vl_config: &crate::models::paddleocr_vl::ModelConfig,
-    tokenizer: &tokenizers::Tokenizer,
-    renderer: &mut pdf::PdfRenderer,
-    docpost_dir: &Path,
-) -> Result<PathBuf> {
-    run_pdf_with_ane(
-        pdf_path,
-        output_dir,
-        layout,
-        vl_model,
-        vl_config,
-        tokenizer,
-        renderer,
-        docpost_dir,
-        None,
-        LAYOUT_THRESHOLD,
-        MAX_NEW_TOKENS,
-        DEFAULT_MIN_PIXELS,
-        DEFAULT_MAX_PIXELS,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn run_pdf_with_ane(
-    pdf_path: &Path,
-    output_dir: &Path,
-    layout: &mut LayoutV4Model,
-    vl_model: &mut PaddleOcrVlModel,
-    vl_config: &crate::models::paddleocr_vl::ModelConfig,
-    tokenizer: &tokenizers::Tokenizer,
-    renderer: &mut pdf::PdfRenderer,
-    docpost_dir: &Path,
-    ane_vision: Option<&crate::ane::vision::AneVisionEngine>,
-    layout_threshold: f32,
-    max_new_tokens: usize,
-    min_pixels: i32,
-    max_pixels: i32,
-) -> Result<PathBuf> {
-    let pages = renderer.render_pdf(pdf_path)?;
-    let stem = pdf_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "output".to_string());
-    let output = run_pages_in_memory(
-        &pages,
-        &stem,
-        &pdf_path.to_string_lossy(),
-        layout,
-        vl_model,
-        vl_config,
-        tokenizer,
-        docpost_dir,
-        ane_vision,
-        layout_threshold,
-        max_new_tokens,
-        min_pixels,
-        max_pixels,
-    )?;
-    write_pdf_output(&output, output_dir, &stem)
 }
 
 pub fn write_pdf_output(output: &PdfOutput, output_dir: &Path, stem: &str) -> Result<PathBuf> {
@@ -452,45 +381,6 @@ pub fn run_pages_in_memory(
         }
     }
 
-    if let Ok(dump_dir) = std::env::var("DOCKIT_DUMP_ENGINE_INPUT") {
-        let dump_path = Path::new(&dump_dir);
-        std::fs::create_dir_all(dump_path)?;
-        let mut pages_json: Vec<serde_json::Value> = Vec::new();
-        for (page_idx, fin) in pages_final.iter().enumerate() {
-            let page_img = &pages[page_idx];
-            let (pw, ph) = (page_img.width() as f64, page_img.height() as f64);
-            let mut blocks_json: Vec<serde_json::Value> = Vec::new();
-            for b in fin.iter() {
-                let norm = |v: i32, size: f64| -> i64 {
-                    ((v as f64) / size * 1000.0).round_ties_even() as i64
-                };
-                blocks_json.push(serde_json::json!({
-                    "block_label": b.label,
-                    "block_bbox": [
-                        norm(b.bbox[0], pw).clamp(0, 1000),
-                        norm(b.bbox[1], ph).clamp(0, 1000),
-                        norm(b.bbox[2], pw).clamp(0, 1000),
-                        norm(b.bbox[3], ph).clamp(0, 1000),
-                    ],
-                    "block_content": b.content,
-                }));
-            }
-            page_img.save(dump_path.join(format!("page_{page_idx}.png")))?;
-            pages_json.push(serde_json::json!({
-                "parsing_res_list": blocks_json,
-                "width": page_img.width(),
-                "height": page_img.height(),
-                "input_path": input_path_label,
-                "page_index": page_idx,
-                "page_count": pages.len(),
-            }));
-        }
-        std::fs::write(
-            dump_path.join("pages.json"),
-            serde_json::to_string(&pages_json)?,
-        )?;
-    }
-
     // 多页文档且模型包可用时走 doc_postprocess 引擎（与官方 restructure_pages 等价）。
     if pages_final.len() > 1 && docpost_dir.join("bundle.json").exists() {
         return run_pdf_with_engine(
@@ -531,13 +421,6 @@ pub fn run_pages_in_memory(
         images: markdown_images,
         page_count: pages.len(),
     })
-}
-
-pub struct Models {
-    pub layout: LayoutV4Model,
-    pub vl: PaddleOcrVlModel,
-    pub vl_config: crate::models::paddleocr_vl::ModelConfig,
-    pub tokenizer: tokenizers::Tokenizer,
 }
 
 fn run_pdf_with_engine(
@@ -707,18 +590,5 @@ fn run_pdf_with_engine(
         markdown: markdown_text,
         images: out_images,
         page_count: pages.len(),
-    })
-}
-
-pub fn load_models(vlm_dir: &Path, layout_dir: &Path) -> Result<Models> {
-    let vl_config = load_config(vlm_dir)?;
-    let tokenizer = load_tokenizer(vlm_dir)?;
-    let vl = PaddleOcrVlModel::load(vlm_dir, &vl_config)?;
-    let layout = LayoutV4Model::load(layout_dir)?;
-    Ok(Models {
-        layout,
-        vl,
-        vl_config,
-        tokenizer,
     })
 }

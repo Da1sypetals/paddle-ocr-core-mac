@@ -196,13 +196,12 @@ fn merge_images(images: &[DynamicImage], aligns_src: &[String]) -> Option<Dynami
     if images.len() == 1 {
         return Some(images[0].clone());
     }
-    let mut aligns: Vec<String> = Vec::new();
-    if aligns_src.len() == 1 && aligns_src.len() != images.len() - 1 {
+    let aligns: Vec<String> = if aligns_src.len() == 1 && aligns_src.len() != images.len() - 1 {
         // 与 Python 相同：单独字符串会复制 len-1 次；此处长度不符则补齐（不会发生于调用点）。
-        aligns = vec![aligns_src[0].clone(); images.len() - 1];
+        vec![aligns_src[0].clone(); images.len() - 1]
     } else {
-        aligns = aligns_src.to_vec();
-    }
+        aligns_src.to_vec()
+    };
     debug_assert_eq!(aligns.len(), images.len() - 1);
 
     // 先模拟迭代合并计算每个图像的 x 偏移（与 Python 相同）。
