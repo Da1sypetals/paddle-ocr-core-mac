@@ -74,6 +74,7 @@ pub fn run_pages_in_memory(
     max_new_tokens: usize,
     min_pixels: i32,
     max_pixels: i32,
+    mut progress_cb: Option<&mut dyn FnMut(f64)>,
 ) -> Result<PdfOutput> {
 
     let image_labels: Vec<&str> = {
@@ -131,6 +132,9 @@ pub fn run_pages_in_memory(
             }
             if is_uniform_image(page) {
                 page_blocks.push(Vec::new());
+                if let Some(cb) = progress_cb.as_deref_mut() {
+                    cb(0.05 * (page_idx + 1) as f64 / pages.len().max(1) as f64);
+                }
                 continue;
             }
             let raw = layout.raw_boxes(page)?;
@@ -228,6 +232,9 @@ pub fn run_pages_in_memory(
                 });
             }
             page_blocks.push(merged);
+            if let Some(cb) = progress_cb.as_deref_mut() {
+                cb(0.05 * (page_idx + 1) as f64 / pages.len().max(1) as f64);
+            }
         }
         for t in deferred_ane_tables.drain(..) {
             feed_q.push(t);
@@ -247,6 +254,11 @@ pub fn run_pages_in_memory(
                 (&e.image, e.prompt.as_str(), !is_table)
             })
             .collect();
+        let mut batch_cb = |done: usize, total: usize| {
+            if let Some(cb) = progress_cb.as_deref_mut() {
+                cb(0.05 + 0.90 * done as f64 / total.max(1) as f64);
+            }
+        };
         let texts = vl_model.generate_batch_consume_stream(
             &items,
             gpu_only_indices,
@@ -262,12 +274,16 @@ pub fn run_pages_in_memory(
             max_pixels,
             vl_config,
             tokenizer,
+            Some(&mut batch_cb),
         )?;
         for (e, text) in entries.iter_mut().zip(texts) {
             e.content = text;
         }
         Ok(())
     })?;
+    if let Some(cb) = progress_cb.as_deref_mut() {
+        cb(0.95);
+    }
 
     // 组装每页解析结果。
     let mut pages_final: Vec<Vec<FinalBlock>> = Vec::new();
@@ -416,6 +432,9 @@ pub fn run_pages_in_memory(
         }
     }
 
+    if let Some(cb) = progress_cb.as_deref_mut() {
+        cb(1.0);
+    }
     Ok(PdfOutput {
         markdown: markdown_text,
         images: markdown_images,

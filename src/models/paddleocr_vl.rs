@@ -1935,6 +1935,7 @@ impl PaddleOcrVlModel {
                 max_pixels,
                 config,
                 tokenizer,
+                None,
             )
         })
     }
@@ -1953,6 +1954,7 @@ impl PaddleOcrVlModel {
         max_pixels: i32,
         config: &ModelConfig,
         tokenizer: &tokenizers::Tokenizer,
+        mut progress_cb: Option<&mut dyn FnMut(usize, usize)>,
     ) -> Result<Vec<String>> {
         use mlx_rs::ops::indexing::TryIndexMutOp;
         use std::collections::VecDeque;
@@ -2405,6 +2407,9 @@ impl PaddleOcrVlModel {
                         if id == config.eos_token_id {
                             finished[i] = true;
                             total_finished += 1;
+                            if let Some(cb) = progress_cb.as_deref_mut() {
+                                cb(total_finished, n);
+                            }
                             wave_changed = true;
                             continue;
                         }
@@ -2412,6 +2417,9 @@ impl PaddleOcrVlModel {
                         if generated[i].len() >= max_tokens {
                             finished[i] = true;
                             total_finished += 1;
+                            if let Some(cb) = progress_cb.as_deref_mut() {
+                                cb(total_finished, n);
+                            }
                             wave_changed = true;
                         }
                     }
@@ -2640,11 +2648,19 @@ impl PaddleOcrVlModel {
                 let id = ids[bi];
                 if id == config.eos_token_id {
                     finished[i] = true;
+                    total_finished += 1;
+                    if let Some(cb) = progress_cb.as_deref_mut() {
+                        cb(total_finished, n);
+                    }
                     continue;
                 }
                 generated[i].push(id as u32);
                 if generated[i].len() >= max_tokens {
                     finished[i] = true;
+                    total_finished += 1;
+                    if let Some(cb) = progress_cb.as_deref_mut() {
+                        cb(total_finished, n);
+                    }
                 }
             }
         }

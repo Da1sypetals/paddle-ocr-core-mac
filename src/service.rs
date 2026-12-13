@@ -297,6 +297,16 @@ impl OcrService {
 
     /// 对已渲染的页面图片序列执行完整版面检测 + 识别 + 后处理，返回内存 Markdown 与提取图片。
     pub fn process_pages(&mut self, pages: &[DynamicImage], doc_name: &str) -> Result<PdfOutput> {
+        self.process_pages_with_progress(pages, doc_name, &mut |_| {})
+    }
+
+    /// 同 process_pages，但通过 progress_cb 回报 0.0 至 1.0 的完成比例。
+    pub fn process_pages_with_progress(
+        &mut self,
+        pages: &[DynamicImage],
+        doc_name: &str,
+        progress_cb: &mut dyn FnMut(f64),
+    ) -> Result<PdfOutput> {
         let cfg = self.config.clone();
         let m = self.require_loaded()?;
         let stem = Path::new(doc_name)
@@ -317,6 +327,7 @@ impl OcrService {
             cfg.max_new_tokens,
             cfg.min_pixels,
             cfg.max_pixels,
+            Some(progress_cb),
         )?;
         mlx_clear_metal_cache();
         Ok(out)
@@ -324,6 +335,15 @@ impl OcrService {
 
     /// 解析 PDF 文件并在内存中返回 Markdown 与提取的图片。
     pub fn process_pdf(&mut self, pdf_path: &Path) -> Result<PdfOutput> {
+        self.process_pdf_with_progress(pdf_path, &mut |_| {})
+    }
+
+    /// 同 process_pdf，但通过 progress_cb 回报 0.0 至 1.0 的完成比例。
+    pub fn process_pdf_with_progress(
+        &mut self,
+        pdf_path: &Path,
+        progress_cb: &mut dyn FnMut(f64),
+    ) -> Result<PdfOutput> {
         let cfg = self.config.clone();
         let m = self.require_loaded()?;
         let pages = m.renderer.render_pdf(pdf_path)?;
@@ -345,6 +365,7 @@ impl OcrService {
             cfg.max_new_tokens,
             cfg.min_pixels,
             cfg.max_pixels,
+            Some(progress_cb),
         )?;
         mlx_clear_metal_cache();
         Ok(out)
@@ -373,6 +394,7 @@ impl OcrService {
             cfg.max_new_tokens,
             cfg.min_pixels,
             cfg.max_pixels,
+            None,
         )?;
         mlx_clear_metal_cache();
         Ok(out)
