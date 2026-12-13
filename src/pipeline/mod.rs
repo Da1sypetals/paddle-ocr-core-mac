@@ -404,6 +404,7 @@ pub fn run_pages_in_memory(
             stem,
             pages,
             &pages_final,
+            &all_imgs_in_doc,
             docpost_dir,
         );
     }
@@ -447,6 +448,7 @@ fn run_pdf_with_engine(
     stem: &str,
     pages: &[DynamicImage],
     pages_final: &[Vec<FinalBlock>],
+    imgs_in_doc: &[DocImage],
     docpost_dir: &Path,
 ) -> Result<PdfOutput> {
     use docpost::features::GrayImage;
@@ -577,13 +579,15 @@ fn run_pdf_with_engine(
     for (page_idx, fin) in final_pages.iter().enumerate() {
         let page_img = &pages[page_idx];
         let (iw, ih) = (page_img.width() as f64, page_img.height() as f64);
-        let mut basic_images: HashMap<(String, [i32; 4]), (String, DynamicImage)> =
-            HashMap::new();
+        let mut basic_images: Vec<(String, [i32; 4], String, DynamicImage)> = Vec::new();
         for b in &pages_final[page_idx] {
             if let (Some(p), Some(im)) = (&b.image_path, &b.image) {
-                basic_images
-                    .entry((b.label.clone(), b.bbox))
-                    .or_insert_with(|| (p.clone(), im.clone()));
+                if !basic_images
+                    .iter()
+                    .any(|(l, bb, _, _)| *l == b.label && *bb == b.bbox)
+                {
+                    basic_images.push((b.label.clone(), b.bbox, p.clone(), im.clone()));
+                }
             }
         }
         for b in docpost::text_features::dblocks(fin) {
@@ -596,7 +600,17 @@ fn run_pdf_with_engine(
                 (py_round(nb[3] / 1000.0 * ih) as i64).clamp(0, page_img.height() as i64) as i32,
             ];
             let (mut image_path, mut image) = (None, None);
-            if let Some((p, im)) = basic_images.get(&(label.clone(), bbox)) {
+            // 官方按 (label, 像素框) 精确匹配；本移植的归一化往返可能差 1px，
+            // 同标签且各坐标相差不超过 1px 时复用基础路径与图片，避免同图双文件。
+            let basic_hit = basic_images
+                .iter()
+                .find(|(l, bb, _, _)| *l == label && *bb == bbox)
+                .or_else(|| {
+                    basic_images.iter().find(|(l, bb, _, _)| {
+                        *l == label && (0..4).all(|k| (bb[k] - bbox[k]).abs() <= 1)
+                    })
+                });
+            if let Some((_, _, p, im)) = basic_hit {
                 image_path = Some(p.clone());
                 image = Some(im.clone());
             } else if matches!(label.as_str(), "image" | "seal" | "chart") {
@@ -629,10 +643,26 @@ fn run_pdf_with_engine(
     let (rendered, all_images) = markdown::blocks_to_markdown(&all_blocks, first_page_width);
     // 与官方 unified 一致：渲染后做 markdown 修复，再按最终文本引用筛选图片。
     let (markdown_text, _repairs) = docpost::extras::markdown_repairs(&rendered, &ctx, true);
-    let out_images: Vec<(String, DynamicImage)> = all_images
+    let mut out_images: Vec<(String, DynamicImage)> = all_images
         .into_iter()
         .filter(|(p, _)| markdown_text.contains(p.as_str()))
         .collect();
+    // 与官方 save_to_markdown 一致：imgs_in_doc 全部图片也一并保存（同名覆盖）。
+    {
+        let mut by_path: HashMap<String, usize> = out_images
+            .iter()
+            .enumerate()
+            .map(|(i, (p, _))| (p.clone(), i))
+            .collect();
+        for doc_img in imgs_in_doc {
+            if let Some(&i) = by_path.get(&doc_img.path) {
+                out_images[i].1 = doc_img.img.clone();
+            } else {
+                by_path.insert(doc_img.path.clone(), out_images.len());
+                out_images.push((doc_img.path.clone(), doc_img.img.clone()));
+            }
+        }
+    }
     Ok(PdfOutput {
         markdown: markdown_text,
         images: out_images,
