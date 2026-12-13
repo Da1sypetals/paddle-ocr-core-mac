@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use mlx_rs::{
     builder::Builder,
     macros::ModuleParameters,
-    module::{Module, ModuleParameters, ModuleParametersExt, Param},
+    module::{Module, ModuleParametersExt, Param},
     nn,
     ops::{self, indexing::IndexOp},
     Array, StreamOrDevice,
@@ -15,7 +15,6 @@ use super::layout_v3::{
     inverse_sigmoid, upsample_nearest2x, Act, Aifi, CspRep, DecoderLayer, EncOutput, HgBackbone,
     LayoutBox, LayoutConfigFile, MResult, MlpHead, Proj,
 };
-use super::paddleocr_vl::{debug_stats_enabled, print_stats};
 
 /// PP-DocLayoutV4 输入边长（paddlex 预处理 resize 到 800x800 拉伸）。
 pub const LAYOUT_INPUT_SIZE: i32 = 800;
@@ -371,30 +370,6 @@ impl LayoutV4Model {
         model
             .load_safetensors(&weights)
             .with_context(|| format!("load safetensors {weights:?}"))?;
-        if std::env::var_os("DOCKIT_DEBUG_PARAMS").is_some() {
-            use mlx_rs::module::ModuleParameters as _;
-            let loaded = Array::load_safetensors(&weights)?;
-            let params = model.parameters().flatten();
-            let param_keys: std::collections::HashSet<String> =
-                params.keys().map(|k| k.to_string()).collect();
-            let loaded_keys: std::collections::HashSet<String> =
-                loaded.keys().map(|k| k.to_string()).collect();
-            let missing: Vec<&String> = param_keys.difference(&loaded_keys).collect();
-            let extra: Vec<&String> = loaded_keys.difference(&param_keys).collect();
-            tracing::debug!(
-                "[params] model={} loaded={} missing={} extra={}",
-                params.len(),
-                loaded.len(),
-                missing.len(),
-                extra.len()
-            );
-            for k in missing.iter().take(20) {
-                tracing::debug!("[params] MISSING {k}");
-            }
-            for k in extra.iter().take(20) {
-                tracing::debug!("[params] EXTRA {k}");
-            }
-        }
         model.set_training(false);
         Ok(model)
     }
@@ -406,11 +381,6 @@ impl LayoutV4Model {
             proj_feats.push(p.call(&feats[i + 1])?);
         }
         let pan = self.encoder.call(&mut proj_feats)?;
-        if debug_stats_enabled() {
-            for (i, f) in pan.iter().enumerate() {
-                print_stats(&format!("layout.pan.{i}"), f);
-            }
-        }
         let mut sources: Vec<Array> = Vec::new();
         for (i, p) in self.decoder_input_proj.iter_mut().enumerate() {
             sources.push(p.call(&pan[i])?);
@@ -439,14 +409,9 @@ impl LayoutV4Model {
         let sorted = mlx_rs::argsort_axis!(&neg_max, 1)?;
         let topk = sorted.index((.., 0..300));
         let gather10 = ops::broadcast_to(&topk.expand_dims(-1)?, &[b, 300, 10])?;
-        let mut ref_unact = enc_coord.take_along_axis(&gather10, 1)?;
+        let ref_unact = enc_coord.take_along_axis(&gather10, 1)?;
         let gather_d = ops::broadcast_to(&topk.expand_dims(-1)?, &[b, 300, 256])?;
         let target = output_memory.take_along_axis(&gather_d, 1)?;
-        if debug_stats_enabled() {
-            print_stats("layout.flat", &flat);
-            print_stats("layout.output_memory", &output_memory);
-            print_stats("layout.target", &target);
-        }
 
         let mut reference = ops::sigmoid(&ref_unact)?;
         let mut tgt = target;
@@ -483,14 +448,7 @@ impl LayoutV4Model {
                 last_rel = self.s2r_fusion.call(&rel_dir, &roor)?;
                 last_roor = roor;
             }
-            if debug_stats_enabled() {
-                print_stats(&format!("layout.dec_layers.{idx}"), &hidden);
-            }
         }
-        print_stats("layout.logits", &last_logits);
-        print_stats("layout.boxes", &last_refs);
-        print_stats("layout.rel", &last_rel);
-        print_stats("layout.roor", &last_roor);
         Ok((last_logits, last_refs, last_rel, last_roor))
     }
 
@@ -503,7 +461,7 @@ impl LayoutV4Model {
             .as_type::<f32>()?
             .divide(&Array::from_f32(255.0))?
             .expand_dims(0)?;
-        let (mut logits, mut boxes, mut rel, mut roor) = self.forward(&x)?;
+        let (logits, boxes, rel, roor) = self.forward(&x)?;
         logits.eval()?;
         boxes.eval()?;
         rel.eval()?;
@@ -512,10 +470,10 @@ impl LayoutV4Model {
         let boxes_data = boxes.as_type::<f32>()?.as_slice::<f32>().to_vec();
         let rel_data = rel.as_type::<f32>()?.as_slice::<f32>().to_vec();
         let roor_data = roor.as_type::<f32>()?.as_slice::<f32>().to_vec();
-        drop(&mut logits);
-        drop(&mut boxes);
-        drop(&mut rel);
-        drop(&mut roor);
+        drop(logits);
+        drop(boxes);
+        drop(rel);
+        drop(roor);
 
         // PostProcess：sigmoid 后在 query x 类别上取 topk 300。
         let flat_scores: Vec<f32> = logits_data

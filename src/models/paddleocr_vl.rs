@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use image::{DynamicImage, GenericImageView, ImageBuffer, imageops::FilterType};
+use image::{imageops::FilterType, DynamicImage};
 use mlx_rs::{
     builder::Builder,
     error::Exception,
@@ -159,45 +159,6 @@ pub struct ModelConfig {
     pub rope_scaling: RopeScaling,
 }
 
-pub fn debug_stats_enabled() -> bool {
-    std::env::var_os("DOCKIT_DEBUG_STATS").is_some()
-}
-
-pub fn print_stats(name: &str, arr: &Array) {
-    if !debug_stats_enabled() {
-        return;
-    }
-    let flat = match arr.as_type::<f32>().and_then(|a| a.reshape(&[-1])) {
-        Ok(a) => a,
-        Err(_) => return,
-    };
-    if flat.eval().is_err() {
-        return;
-    }
-    let data = flat.as_slice::<f32>();
-    if data.is_empty() {
-        tracing::debug!("[stats] {name}: empty shape={:?}", arr.shape());
-        return;
-    }
-    let n = data.len() as f64;
-    let mean = data.iter().map(|v| *v as f64).sum::<f64>() / n;
-    let var = data.iter().map(|v| (*v as f64 - mean).powi(2)).sum::<f64>() / n;
-    let max_abs = data.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    let argmax_abs = data
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    tracing::debug!(
-        "[stats] {name}: shape={:?} dtype={:?} mean={mean:.6} std={:.6} max_abs={max_abs:.6} argmax_abs={argmax_abs} argmax_val={:.6}",
-        arr.shape(),
-        arr.dtype(),
-        var.sqrt(),
-        data[argmax_abs]
-    );
-}
-
 fn arange_i32(stop: i32) -> MResult<Array> {
     ops::arange::<i32, i32>(None, stop, None)
 }
@@ -224,16 +185,18 @@ fn bilinear_interpolate(image: &Array, new_height: i32, new_width: i32) -> MResu
     let row_positions = if new_height == 1 {
         Array::from_slice::<f32>(&[0.0], &[1])
     } else {
-        (arange_f32(new_height)?.add(&Array::from_f32(0.5))?
+        arange_f32(new_height)?
+            .add(&Array::from_f32(0.5))?
             .multiply(&Array::from_f32(in_h as f32 / new_height as f32))?
-            .add(&Array::from_f32(-0.5))?)
+            .add(&Array::from_f32(-0.5))?
     };
     let col_positions = if new_width == 1 {
         Array::from_slice::<f32>(&[0.0], &[1])
     } else {
-        (arange_f32(new_width)?.add(&Array::from_f32(0.5))?
+        arange_f32(new_width)?
+            .add(&Array::from_f32(0.5))?
             .multiply(&Array::from_f32(in_w as f32 / new_width as f32))?
-            .add(&Array::from_f32(-0.5))?)
+            .add(&Array::from_f32(-0.5))?
     };
 
     let row_floor_raw = row_positions.floor()?.as_type::<i32>()?;
@@ -550,8 +513,8 @@ pub struct VisionEncoderLayer {
 impl VisionEncoderLayer {
     pub fn new(config: &VisionConfig) -> MResult<Self> {
         Ok(Self {
-            layer_norm1: nn::LayerNormBuilder::new(config.hidden_size).eps(1e-6).build()?,
-            layer_norm2: nn::LayerNormBuilder::new(config.hidden_size).eps(1e-6).build()?,
+            layer_norm1: nn::LayerNormBuilder::new(config.hidden_size).eps(1e-6_f32).build()?,
+            layer_norm2: nn::LayerNormBuilder::new(config.hidden_size).eps(1e-6_f32).build()?,
             self_attn: VisionAttention::new(config)?,
             mlp: VisionMlp::new(config.hidden_size, config.intermediate_size)?,
         })
@@ -584,7 +547,7 @@ impl VisionProjector {
         let hidden_size = dim * spatial_merge_size * spatial_merge_size;
         Ok(Self {
             spatial_merge_size,
-            pre_norm: nn::LayerNormBuilder::new(dim).eps(1e-6).build()?,
+            pre_norm: nn::LayerNormBuilder::new(dim).eps(1e-6_f32).build()?,
             linear_1: QLinear::new(hidden_size, hidden_size, true)?,
             linear_2: QLinear::new(hidden_size, context_dim, true)?,
         })
@@ -651,7 +614,6 @@ impl VisionModel {
         let w_ids = ops::remainder(&ar, &Array::from_int(w))?;
         let dim = self.head_dim / 2;
         let inv_freq = exps_inv_freq(dim)?;
-        print_stats("vision.inv_freq", &inv_freq);
         let h_freqs = h_ids
             .as_type::<f32>()?
             .reshape(&[-1, 1])?
@@ -664,21 +626,14 @@ impl VisionModel {
         both.reshape(&[n, -1])
     }
 
-    pub fn call(&mut self, pixel_values: &Array, grid_thw: &Array, debug_index: usize) -> MResult<Array> {
+    pub fn call(&mut self, pixel_values: &Array, grid_thw: &Array) -> MResult<Array> {
         let mut hidden_states = self.embeddings.call(pixel_values, grid_thw)?;
-        print_stats(&format!("vision.embeddings[{debug_index}]"), &hidden_states);
         let rotary_pos_emb = self.rotary_freqs(grid_thw)?;
-        for (idx, layer) in self.layers.iter_mut().enumerate() {
+        for layer in self.layers.iter_mut() {
             hidden_states = layer.call(&hidden_states, &rotary_pos_emb)?;
-            print_stats(
-                &format!("vision.layers.{idx}[{debug_index}]"),
-                &hidden_states,
-            );
         }
         let hidden_states = self.post_layernorm.forward(&hidden_states)?;
-        let output = self.projector.call(&hidden_states, grid_thw)?;
-        print_stats(&format!("vision.projector[{debug_index}]"), &output);
-        Ok(output)
+        self.projector.call(&hidden_states, grid_thw)
     }
 
     pub fn call_batched(&mut self, items: &[(Array, i32, i32)]) -> MResult<Vec<Array>> {
@@ -1230,32 +1185,6 @@ impl PaddleOcrVlModel {
             model.language_model.model.embed_tokens.weight.dtype(),
             model.language_model.model.layers[0].mlp.gate_proj.weight.dtype()
         );
-        if std::env::var_os("DOCKIT_DEBUG_PARAMS").is_some() {
-            use mlx_rs::module::ModuleParameters as _;
-            let loaded = Array::load_safetensors(&weights)?;
-            let params = model.parameters().flatten();
-            let param_keys: std::collections::HashSet<String> =
-                params.keys().map(|k| k.to_string()).collect();
-            let loaded_keys: std::collections::HashSet<String> =
-                loaded.keys().map(|k| k.to_string()).collect();
-            let mut missing: Vec<&String> = param_keys.difference(&loaded_keys).collect();
-            let mut extra: Vec<&String> = loaded_keys.difference(&param_keys).collect();
-            missing.sort();
-            extra.sort();
-            tracing::debug!(
-                "[params] model={} loaded={} missing={} extra={}",
-                params.len(),
-                loaded.len(),
-                missing.len(),
-                extra.len()
-            );
-            for k in missing.iter().take(40) {
-                tracing::debug!("[params] MISSING {k}");
-            }
-            for k in extra.iter().take(40) {
-                tracing::debug!("[params] EXTRA {k}");
-            }
-        }
         for layer in model.language_model.model.layers.iter_mut() {
             layer.self_attn.fuse_qkv().map_err(anyhow::Error::from)?;
             layer.mlp.fuse_gate_up().map_err(anyhow::Error::from)?;
@@ -1270,26 +1199,21 @@ impl PaddleOcrVlModel {
         caches: &mut [Option<KvEntry>],
         causal: bool,
         last_token_only: bool,
-        debug_index: usize,
     ) -> MResult<Array> {
         let (cos, sin) = cos_sin;
-        print_stats(&format!("lm.cos[{debug_index}]"), cos);
-        print_stats(&format!("lm.sin[{debug_index}]"), sin);
         let mut h = inputs_embeds.clone();
         for (idx, layer) in self.language_model.model.layers.iter_mut().enumerate() {
             let cache = caches[idx].as_mut();
             h = layer.call(&h, cos, sin, cache, causal)?;
-            print_stats(&format!("lm.layers.{idx}[{debug_index}]"), &h);
         }
         let h_for_head = if last_token_only && h.shape()[1] > 1 {
             let seq = h.shape()[1];
-            let h_normed = self.language_model.model.norm.forward(&h.index((.., (seq - 1)..seq, ..)))?;
-            print_stats(&format!("lm.norm[{debug_index}]"), &h_normed);
-            h_normed
+            self.language_model
+                .model
+                .norm
+                .forward(&h.index((.., (seq - 1)..seq, ..)))?
         } else {
-            let h_normed = self.language_model.model.norm.forward(&h)?;
-            print_stats(&format!("lm.norm[{debug_index}]"), &h_normed);
-            h_normed
+            self.language_model.model.norm.forward(&h)?
         };
         self.language_model.lm_head.forward(&h_for_head)
     }
@@ -1324,15 +1248,10 @@ impl PaddleOcrVlModel {
             let patches_arr = cpu_patches_to_mlx(&cpu_img.patches_hwc, grid_h, grid_w, config.vision_config.patch_size)?
                 .as_dtype(weight_dtype)?;
             self.visual
-                .call(&patches_arr, &prepped.grid_thw, 0)
+                .call(&patches_arr, &prepped.grid_thw)
                 .map_err(anyhow::Error::from)?
         };
         tracing::debug!("vision {}ms", timing_start.elapsed().as_millis());
-        if std::env::var_os("DOCKIT_SYNC_TIMING").is_some() {
-            image_features.eval()?;
-            tracing::debug!("vision_sync {}ms", timing_start.elapsed().as_millis());
-        }
-        print_stats("vision.features", &image_features);
         self.finish_prefill_meta(&prepped, &image_features, max_tokens, config, timing_start)
     }
 
@@ -1393,16 +1312,13 @@ impl PaddleOcrVlModel {
             &inputs_embeds,
             &input_ids,
         )?;
-        print_stats("lm.inputs_embeds", &merged);
 
         let (position_ids, rope_delta) = rope_index(
             &prepped.input_ids_vec,
             config.image_token_id,
-            config.vision_start_token_id,
             prepped.grid_h / config.vision_config.spatial_merge_size,
             prepped.grid_w / config.vision_config.spatial_merge_size,
         )?;
-        print_stats("lm.position_ids", &position_ids);
 
         let target_dtype = merged.dtype();
         let cos_sin = mrope_cos_sin(
@@ -1424,20 +1340,8 @@ impl PaddleOcrVlModel {
             })
             .collect();
 
-        let logits = self.language_forward(
-            &merged,
-            &cos_sin,
-            &mut caches,
-            true,
-            true,
-            0,
-        )?;
+        let logits = self.language_forward(&merged, &cos_sin, &mut caches, true, true)?;
         tracing::debug!("prefill {}ms", timing_start.elapsed().as_millis());
-        if std::env::var_os("DOCKIT_SYNC_TIMING").is_some() {
-            logits.eval()?;
-            tracing::debug!("prefill_sync {}ms", timing_start.elapsed().as_millis());
-        }
-        print_stats("lm.prefill_logits", &logits);
 
         let first_token = argmax_last_tensor(&logits)?;
         let cache_offset = seq_len;
@@ -1517,7 +1421,6 @@ impl PaddleOcrVlModel {
             let (position_ids, rope_delta) = rope_index(
                 &meta.input_ids_vec,
                 config.image_token_id,
-                config.vision_start_token_id,
                 meta.grid_h / config.vision_config.spatial_merge_size,
                 meta.grid_w / config.vision_config.spatial_merge_size,
             )?;
@@ -1631,30 +1534,6 @@ impl PaddleOcrVlModel {
         Ok(results)
     }
 
-    pub fn generate(
-        &mut self,
-        image: &DynamicImage,
-        prompt_text: &str,
-        max_tokens: usize,
-        min_pixels: i32,
-        max_pixels: i32,
-        config: &ModelConfig,
-        tokenizer: &tokenizers::Tokenizer,
-        skip_special_tokens: bool,
-    ) -> Result<String> {
-        self.generate_with_ane(
-            image,
-            prompt_text,
-            max_tokens,
-            min_pixels,
-            max_pixels,
-            config,
-            tokenizer,
-            skip_special_tokens,
-            None,
-        )
-    }
-
     pub fn generate_with_ane(
         &mut self,
         image: &DynamicImage,
@@ -1717,7 +1596,6 @@ impl PaddleOcrVlModel {
                 &mut state.caches,
                 false,
                 false,
-                step + 1,
             )?;
             current_token = argmax_last_tensor(&logits1)?;
             pending.push(current_token.clone());
@@ -1982,18 +1860,6 @@ pub fn spawn_ane_vision_pipeline<'scope, 'env>(
 }
 
 impl PaddleOcrVlModel {
-    pub fn generate_batch(
-        &mut self,
-        items: &[(&DynamicImage, &str, bool)],
-        max_tokens: usize,
-        min_pixels: i32,
-        max_pixels: i32,
-        config: &ModelConfig,
-        tokenizer: &tokenizers::Tokenizer,
-    ) -> Result<Vec<String>> {
-        self.generate_batch_accel(items, max_tokens, min_pixels, max_pixels, config, tokenizer, None)
-    }
-
     /// 异构加速批量识别（支持整篇文档级连续批处理 + ANE 视觉编码线程与 GPU 解码并行 + 原地槽位池）。
     pub fn generate_batch_accel(
         &mut self,
@@ -2857,12 +2723,10 @@ fn merge_image_features(
 fn rope_index(
     input_ids: &[i32],
     image_token_id: i32,
-    vision_start_token_id: i32,
     llm_grid_h: i32,
     llm_grid_w: i32,
 ) -> Result<(Array, i32)> {
     let seq_len = input_ids.len() as i32;
-    let num_image_tokens = input_ids.iter().filter(|t| **t == image_token_id).count() as i32;
     let ed = input_ids
         .iter()
         .position(|t| *t == image_token_id)
@@ -2911,16 +2775,9 @@ fn rope_index(
     } else {
         ops::concatenate_axis(&segments, 1)?
     };
-    let _ = num_image_tokens;
     let position_ids = position_ids.reshape(&[3, 1, seq_len])?;
     let delta = max_pos + 1 - seq_len;
     Ok((position_ids, delta))
-}
-
-pub struct ProcessedImage {
-    pub patches: Array,
-    pub grid_h: i32,
-    pub grid_w: i32,
 }
 
 pub fn smart_resize(height: i32, width: i32, factor: i32, min_pixels: i32, max_pixels: i32) -> (i32, i32) {
@@ -3015,56 +2872,6 @@ pub fn cpu_patches_to_mlx(
         .transpose_axes(&[0, 1, 4, 2, 3])
 }
 
-pub fn preprocess_image(
-    image: &DynamicImage,
-    min_pixels: i32,
-    max_pixels: i32,
-    vision_config: &VisionConfig,
-) -> ProcessedImage {
-    let rgb = image.to_rgb8();
-    let (width, height) = rgb.dimensions();
-    let factor = vision_config.patch_size * vision_config.spatial_merge_size;
-    let (resized_h, resized_w) = smart_resize(
-        height as i32,
-        width as i32,
-        factor,
-        min_pixels,
-        max_pixels,
-    );
-    let resized = image::imageops::resize(
-        &rgb,
-        resized_w as u32,
-        resized_h as u32,
-        FilterType::CatmullRom,
-    );
-    let raw: Vec<u8> = resized.pixels().flat_map(|p| p.0).collect();
-    let img = Array::from_slice::<u8>(&raw, &[resized_h, resized_w, 3]);
-    let normalized = img
-        .as_type::<f32>()
-        .unwrap()
-        .divide(&Array::from_f32(255.0))
-        .unwrap()
-        .add(&Array::from_f32(-0.5))
-        .unwrap()
-        .divide(&Array::from_f32(0.5))
-        .unwrap();
-    let patch = vision_config.patch_size;
-    let grid_h = resized_h / patch;
-    let grid_w = resized_w / patch;
-    let patches = normalized
-        .reshape(&[grid_h, patch, grid_w, patch, 3])
-        .unwrap()
-        .transpose_axes(&[0, 2, 4, 1, 3])
-        .unwrap()
-        .reshape(&[1, grid_h * grid_w, 3, patch, patch])
-        .unwrap();
-    ProcessedImage {
-        patches,
-        grid_h,
-        grid_w,
-    }
-}
-
 pub fn load_config(dir: &Path) -> Result<ModelConfig> {
     let file = std::fs::File::open(dir.join("config.json"))?;
     let config: ModelConfig = serde_json::from_reader(file)?;
@@ -3076,6 +2883,3 @@ pub fn load_tokenizer(dir: &Path) -> Result<tokenizers::Tokenizer> {
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     Ok(tok)
 }
-
-#[allow(dead_code)]
-fn _unused(_img: &ImageBuffer<image::Rgb<u8>, Vec<u8>>) {}
