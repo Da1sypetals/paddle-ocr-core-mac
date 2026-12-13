@@ -477,7 +477,7 @@ fn run_pdf_with_engine(
         let blocks_json: Vec<serde_json::Value> = fin
             .iter()
             .map(|b| {
-                json!({
+                let mut obj = json!({
                     "block_label": b.label,
                     "block_bbox": [
                         norm(b.bbox[0], pw),
@@ -486,7 +486,16 @@ fn run_pdf_with_engine(
                         norm(b.bbox[3], ph),
                     ],
                     "block_content": b.content,
-                })
+                });
+                // 官方引擎输入为完整页面字典，title_level/group_id 随块保留；
+                // 标题级别在未被 ML 改写的块上靠该字段输出，丢失即回退为一级。
+                if let Some(tl) = b.title_level {
+                    obj["title_level"] = json!(tl);
+                }
+                if let Some(gid) = b.group_id {
+                    obj["group_id"] = json!(gid);
+                }
+                obj
             })
             .collect();
         input_pages.push(json!({

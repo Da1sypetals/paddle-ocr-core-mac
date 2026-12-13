@@ -64,7 +64,8 @@ fn format_para_title(block: &FinalBlock) -> String {
         None => format_title(block),
         Some(level) => {
             let level = level.max(0) as usize;
-            collapse_soft_newlines(&format!("{} {}", "#".repeat(level), block.content))
+            // 官方 format_para_title 为 f"#{'#' * level}"：title_level=0 对应一级标题。
+            collapse_soft_newlines(&format!("{} {}", "#".repeat(level + 1), block.content))
         }
     }
 }
