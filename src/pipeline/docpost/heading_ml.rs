@@ -284,9 +284,9 @@ pub fn apply(
     } else {
         x.clone()
     };
-    x = binary_x;
+    // 二分类模型用增强特征，深度/span 模型用原始特征（官方 apply 的口径）。
     let mut p: Vec<f64> = binary
-        .predict_proba_f32(&x)
+        .predict_proba_f32(&binary_x)
         .iter()
         .map(|row| row[1])
         .collect();

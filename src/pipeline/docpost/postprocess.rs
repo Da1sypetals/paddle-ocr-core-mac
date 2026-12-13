@@ -9,7 +9,7 @@ use super::block::{block_to_dict, ResPage};
 use super::fast_html::Soup;
 use super::heading_ml_features::MlRecord;
 use super::merge_table;
-use super::textutil::{median_or, nfkc, py_isspace, py_trim};
+use super::textutil::{median_or, nfkc, py_isspace, py_round, py_trim};
 use super::{narrative, recover_headings, Ctx};
 
 pub const IGNORE: &[&str] = &[
@@ -1322,6 +1322,15 @@ pub fn export_records(
             } else {
                 0
             };
+            // 官方记录 box 为像素坐标；引擎块坐标已归一化到 0..1000，此处转回像素，
+            // 使特征提取中的 box/width 与官方一致（误用千分比值会整体错位）。
+            let (pw, ph) = (p.width() as f64, p.height() as f64);
+            let px_bbox = [
+                py_round(b.bbox[0] as f64 * pw / 1000.0),
+                py_round(b.bbox[1] as f64 * ph / 1000.0),
+                py_round(b.bbox[2] as f64 * pw / 1000.0),
+                py_round(b.bbox[3] as f64 * ph / 1000.0),
+            ];
             records.push(MlRecord {
                 page: pi + 1,
                 index: bi,
@@ -1336,9 +1345,9 @@ pub fn export_records(
                     .and_then(|s| s.get("block_content"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
-                bbox: b.bbox.map(|v| v as f64),
-                width: p.width() as f64,
-                height: p.height() as f64,
+                bbox: px_bbox,
+                width: pw,
+                height: ph,
                 visual: b
                     .extra
                     .get("_visual_font")
@@ -1346,8 +1355,13 @@ pub fn export_records(
                     .unwrap_or_else(|| json!({})),
                 estimated_font: recover_headings::block_font(
                     &b.content,
-                    b.bbox,
-                    p.width() as f64,
+                    [
+                        px_bbox[0] as i64,
+                        px_bbox[1] as i64,
+                        px_bbox[2] as i64,
+                        px_bbox[3] as i64,
+                    ],
+                    pw,
                 ),
                 family: recover_headings::family(&b.content),
                 toc_hint: b
