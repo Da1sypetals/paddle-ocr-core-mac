@@ -95,8 +95,6 @@ pub fn render(final_pages: &[Value]) -> String {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
-        let pw = page.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let ph = page.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let mut markdown = String::new();
         for b in dblocks(page) {
             let label = dlabel(b).to_string();
@@ -125,11 +123,12 @@ pub fn render(final_pages: &[Value]) -> String {
                 ));
             }
             if let Some(_p) = &image_path {
-                let scales = [pw, ph, pw, ph];
+                // 引擎内部坐标已归一化到 0..1000（输入端 run_pdf_with_engine 已转换），
+                // 文件名直接使用该坐标；官方渲染器对像素坐标归一化一次，本移植
+                // 若再除以页面尺寸即发生二次归一化，裁剪范围整体缩小错位。
                 let bx: Vec<i64> = bbox
                     .iter()
-                    .zip(scales.iter())
-                    .map(|(v, s)| py_round(v / s * 1000.0).clamp(0.0, 1000.0) as i64)
+                    .map(|v| py_round(*v).clamp(0.0, 1000.0) as i64)
                     .collect();
                 image_path = Some(format!(
                     "page{}_{}_{}_{}_{}.jpg",

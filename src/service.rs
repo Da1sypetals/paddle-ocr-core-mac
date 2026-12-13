@@ -23,7 +23,7 @@ pub struct OcrServiceConfig {
     pub ane_cache_dir: Option<PathBuf>,
     /// 是否启用 Apple Neural Engine 视觉编码加速（默认 true）。
     pub use_ane: bool,
-    /// 版面检测置信度阈值（默认 0.5）。
+    /// 版面检测置信度阈值（默认 0.3，对应 PaddleOCR-VL-1.8 管线配置 LayoutDetection.threshold）。
     pub layout_threshold: f32,
     /// VLM 最大生成 token 数（默认 4096）。
     pub max_new_tokens: usize,
@@ -45,7 +45,7 @@ impl OcrServiceConfig {
             docpost_dir: docpost_dir.into(),
             ane_cache_dir: None,
             use_ane: true,
-            layout_threshold: 0.5,
+            layout_threshold: 0.3,
             max_new_tokens: 4096,
             min_pixels: 112_896,
             max_pixels: 1_003_520,

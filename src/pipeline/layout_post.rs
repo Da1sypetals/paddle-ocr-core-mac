@@ -37,8 +37,9 @@ struct WorkBox {
     order: i32,
 }
 
-/// LayoutAnalysisProcess.apply 在基线配置下的路径复刻：
-/// threshold=0.5、nms/unclip/merge 均为 None、quad+qi+rel/roor 齐备。
+/// LayoutAnalysisProcess.apply 按 PaddleOCR-VL-1.8 管线配置复刻：
+/// threshold=0.3、layout_nms=True（nms_quad）、layout_unclip_ratio=[1.0, 1.0]
+/// （恒等）、layout_merge_bboxes_mode 按类 large/union、quad+qi+rel/roor 齐备。
 pub fn layout_postprocess_v4(
     raw: LayoutV4Raw,
     labels: &dyn Fn(i32) -> String,
@@ -82,6 +83,43 @@ pub fn layout_postprocess_v4(
         b.order = *r;
     }
 
+    // layout_nms=True（PaddleOCR-VL-1.8 管线配置）：nms_quad 四边形 IoU 贪心抑制，
+    // 同类阈值 0.6、异类阈值 0.98。索引按分数降序（np.argsort 后逆序）。
+    {
+        let areas: Vec<f32> = boxes.iter().map(|b| repaired_polygon_area(&b.quad)).collect();
+        let mut remaining: Vec<usize> = (0..boxes.len()).collect();
+        remaining.sort_by(|&a, &b| {
+            boxes[b]
+                .score
+                .partial_cmp(&boxes[a].score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.cmp(&a))
+        });
+        let mut keep_mask = vec![false; boxes.len()];
+        while let Some(&cur) = remaining.first() {
+            remaining.remove(0);
+            keep_mask[cur] = true;
+            let cur_quad = boxes[cur].quad;
+            let cur_cls = boxes[cur].cls_id;
+            remaining.retain(|&oi| {
+                let inter = quad_intersection_area(&cur_quad, &boxes[oi].quad);
+                let union = areas[cur] + areas[oi] - inter;
+                let iou = if union > 0.0 { inter / union } else { 0.0 };
+                let thresh = if cur_cls == boxes[oi].cls_id { 0.6 } else { 0.98 };
+                iou < thresh
+            });
+        }
+        let mut idx = 0;
+        boxes.retain(|_| {
+            let keep = keep_mask[idx];
+            idx += 1;
+            keep
+        });
+    }
+    if boxes.is_empty() {
+        return Vec::new();
+    }
+
     // 丢弃覆盖近整页的 image 框（面积按 quad 鞋带公式，除非全部被丢弃）。
     if boxes.len() > 1 {
         let area_thres = if page_w > page_h { 0.82f32 } else { 0.93f32 };
@@ -94,6 +132,48 @@ pub fn layout_postprocess_v4(
             let mut it = is_large.into_iter();
             boxes.retain(|_| !it.next().unwrap_or(false));
         }
+    }
+    if boxes.is_empty() {
+        return Vec::new();
+    }
+
+    // layout_merge_bboxes_mode（PaddleOCR-VL-1.8 配置）：chart、display_formula、
+    // doc_title、inline_formula、paragraph_title 五类为 "large" 模式——框面积被
+    // 该类某框覆盖 ≥90% 的其他框丢弃；其余类别为 "union"（无操作）。
+    // PP-DocLayoutV4 标签表无 "formula" 类，官方 formula_index 守卫不触发。
+    {
+        const LARGE_CLASSES: [&str; 5] = [
+            "chart",
+            "display_formula",
+            "doc_title",
+            "inline_formula",
+            "paragraph_title",
+        ];
+        let areas: Vec<f32> = boxes.iter().map(|b| repaired_polygon_area(&b.quad)).collect();
+        let mut contained = vec![false; boxes.len()];
+        for cat in LARGE_CLASSES {
+            for i in 0..boxes.len() {
+                if areas[i] <= 0.0 {
+                    continue;
+                }
+                for j in 0..boxes.len() {
+                    if i == j || boxes[j].label != cat {
+                        continue;
+                    }
+                    let inter = quad_intersection_area(&boxes[i].quad, &boxes[j].quad);
+                    if inter / areas[i] >= 0.9 {
+                        contained[i] = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut idx = 0;
+        boxes.retain(|_| {
+            let keep = !contained[idx];
+            idx += 1;
+            keep
+        });
     }
     if boxes.is_empty() {
         return Vec::new();

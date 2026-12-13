@@ -42,18 +42,16 @@ pub fn apply(ctx: &Ctx, raw_pages: &[Value], final_pages: &mut [Value]) -> Vec<V
             })
             .collect();
         let page = &mut final_pages[pi];
-        let w = page.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let h = page.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let mut hits: Vec<usize> = Vec::new();
         for (i, b) in dblocks(page).iter().enumerate() {
             if matches!(dlabel(b), "image" | "chart" | "seal") {
+                // 引擎内部坐标已归一化到 0..1000，直接与节点归一化框比较。
                 let raw = super::text_features::dbbox(b);
-                let scales = [w, h, w, h];
                 let bx: (i64, i64, i64, i64) = (
-                    py_round(raw[0] / scales[0] * 1000.0).clamp(0.0, 1000.0) as i64,
-                    py_round(raw[1] / scales[1] * 1000.0).clamp(0.0, 1000.0) as i64,
-                    py_round(raw[2] / scales[2] * 1000.0).clamp(0.0, 1000.0) as i64,
-                    py_round(raw[3] / scales[3] * 1000.0).clamp(0.0, 1000.0) as i64,
+                    py_round(raw[0]).clamp(0.0, 1000.0) as i64,
+                    py_round(raw[1]).clamp(0.0, 1000.0) as i64,
+                    py_round(raw[2]).clamp(0.0, 1000.0) as i64,
+                    py_round(raw[3]).clamp(0.0, 1000.0) as i64,
                 );
                 if originals.contains(&bx) {
                     hits.push(i);
@@ -64,13 +62,8 @@ pub fn apply(ctx: &Ctx, raw_pages: &[Value], final_pages: &mut [Value]) -> Vec<V
             continue;
         }
         let keeper_idx = hits[0];
-        let scales = [w, h, w, h];
-        let new_bbox: Vec<Value> = g
-            .bbox_norm
-            .iter()
-            .zip(scales.iter())
-            .map(|(v, s)| json!(v * s / 1000.0))
-            .collect();
+        // bbox_norm 为 0..1 分数，写入引擎归一化坐标（0..1000）。
+        let new_bbox: Vec<Value> = g.bbox_norm.iter().map(|v| json!(v * 1000.0)).collect();
         dblocks_mut(&mut final_pages[pi])[keeper_idx]
             .as_object_mut()
             .unwrap()
