@@ -6,7 +6,6 @@ use serde_json::{json, Value};
 
 use super::charcount;
 use super::code_regions;
-use super::regions_text;
 use super::text_features::{dblocks, dblocks_mut, dcontent, dlabel, dbbox};
 use super::textutil::py_trim;
 use super::Ctx;

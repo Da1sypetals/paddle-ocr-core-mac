@@ -20,7 +20,6 @@ static RE_SYNTAX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static RE_PAGE_REF: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\d\s*$|\bAD-[AB]\d+").unwrap());
-static RE_HEADING_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\*Heading\b").unwrap());
 static RE_NUMERIC_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[-\d.,\s]+$").unwrap());
 
 pub fn apply(ctx: &Ctx, pre: &mut [Value], final_pages: &mut [Value], mode: &str) -> Vec<Value> {

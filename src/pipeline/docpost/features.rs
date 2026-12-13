@@ -369,9 +369,6 @@ mod tests {
             ],
         };
         let d = distance_transform(&img);
-        for y in 0..5 {
-            eprintln!("{:?}", &d[y * 5..(y + 1) * 5]);
-        }
         assert!(d.iter().all(|&v| v < 10.0), "distance too large");
         assert!((d[6] - std::f32::consts::SQRT_2).abs() < 0.01);
     }

@@ -4,7 +4,7 @@ use fancy_regex::Regex;
 use serde_json::{json, Value};
 
 use super::charcount;
-use super::text_features::{dblocks, dblocks_mut, dcontent, dlabel, dbbox, obj_mut};
+use super::text_features::{dblocks, dblocks_mut, dcontent, dlabel, dbbox};
 use super::text_graph::{is_text, list_match};
 use super::textutil::py_trim;
 

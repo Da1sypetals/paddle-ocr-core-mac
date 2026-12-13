@@ -127,9 +127,6 @@ fn dblocks(page: &Value) -> Vec<Value> {
 fn dwidth(page: &Value) -> f64 {
     page.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0)
 }
-fn dheight(page: &Value) -> f64 {
-    page.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0)
-}
 fn set_dblocks(page: &mut Value, blocks: Vec<Value>) {
     if let Some(obj) = page.as_object_mut() {
         obj.insert("parsing_res_list".to_string(), Value::Array(blocks));
@@ -759,12 +756,6 @@ pub fn heading_kind(text: &str) -> (String, i64) {
         return ("caps".into(), 1);
     }
     ("unknown".into(), 0)
-}
-
-/// 三个层级函数共用的条目视图（original 视图跳过 recovered 块）。
-struct EntryRef {
-    pi: usize,
-    bi: usize,
 }
 
 fn entry_visible(results: &[ResPage], skip_recovered: bool) -> Vec<Vec<usize>> {

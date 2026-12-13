@@ -118,7 +118,7 @@ pub fn apply(
             continue;
         }
         let gap = b.page as i64 - a.page as i64;
-        let (ax, ay, ar, ab) = (a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3]);
+        let (ax, _ay, ar, ab) = (a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3]);
         let (bx, by0, br, _bb) = (b.bbox[0], b.bbox[1], b.bbox[2], b.bbox[3]);
         let x = layout_text::ending(&a.text);
         let y = py_trim(&b.text).to_string();
@@ -234,7 +234,7 @@ pub fn apply(
             for j in (i + 2)..(i + 10).min(nodes.len()) {
                 let b = &nodes[j];
                 let gap = b.page as i64 - a.page as i64;
-                let (ax, ay, ar, ab) = (a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3]);
+                let (ax, _ay, ar, ab) = (a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3]);
                 let (bx, by0, br, _bb) = (b.bbox[0], b.bbox[1], b.bbox[2], b.bbox[3]);
                 if gap > 1 {
                     break;

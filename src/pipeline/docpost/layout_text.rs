@@ -667,7 +667,7 @@ pub fn apply(
             if headings_between(a, b, &visible) {
                 continue;
             }
-            let (ax, ay, ar, ab) = (a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3]);
+            let (ax, _ay, ar, ab) = (a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3]);
             let (bx, by0, br, _bb) = (b.bbox[0], b.bbox[1], b.bbox[2], b.bbox[3]);
             let x = py_trim(&a.text).to_string();
             let y = py_trim(&b.text).to_string();

@@ -6,7 +6,6 @@ use serde_json::{json, Value};
 
 use super::block::ResPage;
 use super::textutil::{median_or, nfkc, py_isspace, py_trim};
-use super::Ctx;
 
 pub const MAJOR: &[&str] = &[
     "abstract",
@@ -348,7 +347,6 @@ static RE_STATUS: LazyLock<Regex> = LazyLock::new(|| {
 
 pub fn propose(results: &mut [ResPage]) -> Vec<Proposal> {
     let records = make_records(results, false);
-    let heads: Vec<&Rec> = records.iter().filter(|r| r.is_heading).collect();
     let mut header_repeats: HashMap<String, i64> = HashMap::new();
     for r in &records {
         if blk(results, r).label == "header" {

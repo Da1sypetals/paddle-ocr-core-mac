@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use super::charcount;
 use super::regions_text;
-use super::text_features::{dblocks, dcontent, dlabel, dbbox, obj_mut};
+use super::text_features::{dblocks, dcontent, dlabel, dbbox};
 use super::Ctx;
 
 static RE_CODE: LazyLock<Regex> = LazyLock::new(|| {

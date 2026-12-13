@@ -188,7 +188,7 @@ fn cover_detect(meta: &[MlRecord], pages: &[Value]) -> Vec<usize> {
             {
                 continue;
             }
-            let (x, y, xx, yy) = (r.bbox[0], r.bbox[1], r.bbox[2], r.bbox[3]);
+            let (x, y, xx, _yy) = (r.bbox[0], r.bbox[1], r.bbox[2], r.bbox[3]);
             let tlen = r.text.chars().count();
             if !(8..=160).contains(&tlen) || !(0.10..=0.45).contains(&(y / h)) {
                 continue;
@@ -265,14 +265,6 @@ pub fn apply(
     let binary = &headings_pkg.models["binary"];
     let depth = &headings_pkg.models["depth"];
     let pair_model = &headings_pkg.models["pair"];
-    if std::env::var_os("DOCKIT_DEBUG_HEADING").is_some() {
-        eprintln!(
-            "heading_ml: x rows={} cols={:?} meta={}",
-            x.len(),
-            x.first().map(|r| r.len()),
-            meta.len()
-        );
-    }
     let binary_x = if headings_pkg
         .extras
         .get("binary_features")

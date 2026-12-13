@@ -36,30 +36,7 @@ pub fn filter_links(
             row
         })
         .collect();
-    if let Ok(path) = std::env::var("DOCKIT_DEBUG_GATE_ROWS") {
-        let mut out: Vec<Value> = Vec::new();
-        for (x, &(i, j)) in rows.iter().zip(links.iter()) {
-            out.push(json!({
-                "from": [nodes[i].page + 1, nodes[i].index],
-                "to": [nodes[j].page + 1, nodes[j].index],
-                "x": x,
-            }));
-        }
-        let _ = std::fs::write(&path, serde_json::to_string(&Value::Array(out)).unwrap());
-    }
     let probs = model.predict_proba_f32(&rows);
-    if let Ok(path) = std::env::var("DOCKIT_DEBUG_GATE_ROWS") {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(Value::Array(mut out)) = serde_json::from_str::<Value>(&text) {
-                for (k, obj) in out.iter_mut().enumerate() {
-                    obj.as_object_mut()
-                        .unwrap()
-                        .insert("p".to_string(), json!(probs[k][1]));
-                }
-                let _ = std::fs::write(&path, serde_json::to_string(&Value::Array(out)).unwrap());
-            }
-        }
-    }
     let mut kept: Vec<(usize, usize)> = Vec::new();
     let mut logs: Vec<Value> = Vec::new();
     for (idx, &(i, j)) in links.iter().enumerate() {

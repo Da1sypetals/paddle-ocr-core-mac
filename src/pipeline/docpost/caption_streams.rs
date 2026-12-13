@@ -74,7 +74,7 @@ pub fn apply(
             pre[*pj].get("width").and_then(|v| v.as_f64()).unwrap_or(0.0),
             pre[*pj].get("height").and_then(|v| v.as_f64()).unwrap_or(0.0),
         );
-        let (ax, ay, ar, ab) = (abox[0] / pw_i, abox[1] / ph_i, abox[2] / pw_i, abox[3] / ph_i);
+        let (ax, _ay, ar, ab) = (abox[0] / pw_i, abox[1] / ph_i, abox[2] / pw_i, abox[3] / ph_i);
         let (bx, by, br, _bb) = (bbox[0] / pw_j, bbox[1] / ph_j, bbox[2] / pw_j, bbox[3] / ph_j);
         let cross = *pj == *pi + 1;
         let column = (mode == "columns"

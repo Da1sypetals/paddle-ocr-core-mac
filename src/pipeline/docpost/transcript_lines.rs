@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use fancy_regex::Regex;
 use serde_json::{json, Map, Value};
 
-use super::text_features::{dblocks, dblocks_mut, dcontent, dlabel, dbbox, obj_mut};
+use super::text_features::{dblocks, dblocks_mut, dcontent, dlabel, dbbox};
 use super::text_graph::{is_text, speaker_re};
 use super::textutil::{median_or, py_trim};
 

@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::text_features::{dblocks, dblocks_mut, dcontent, dlabel, dbbox, obj_mut};
+use super::text_features::{dblocks, dblocks_mut, dcontent, dlabel, dbbox};
 use super::textutil::py_trim;
 
 fn overlap(a: [f64; 4], b: [f64; 4]) -> f64 {

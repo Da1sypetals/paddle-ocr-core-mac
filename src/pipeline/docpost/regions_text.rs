@@ -31,8 +31,6 @@ static RE_INDEX: LazyLock<Regex> =
 static RE_PAGE_TAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[\dixvlcIVXLC .–—/-]+$").unwrap());
 static RE_SINGLE_LETTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z]$").unwrap());
-static RE_SPECIAL_CHARS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^[A-Z]|Special characters").unwrap());
 static RE_NAV_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:Chapter|第.+[章节節篇]|附[图表录]|[一二三四五六七八九十]+、)").unwrap()
 });

@@ -101,7 +101,6 @@ fn split_paragraph(p: &str) -> Vec<String> {
 pub fn apply(text: &str) -> (String, usize) {
     let mut out = String::new();
     let mut n = 0usize;
-    let mut last = 0usize;
     let mut seps: Vec<(usize, usize)> = Vec::new();
     for m in RE_PARA_SPLIT.find_iter(text).filter_map(|m| m.ok()) {
         if m.as_str().starts_with('\n') {
@@ -132,6 +131,5 @@ pub fn apply(text: &str) -> (String, usize) {
     } else {
         out.push_str(para);
     }
-    let _ = last;
     (out, n)
 }

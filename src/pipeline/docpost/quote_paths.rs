@@ -79,7 +79,7 @@ pub fn apply(
             let af = visual_f64(&a.visual, "font", 0.0);
             for j in (i + 2)..(i + 20).min(nodes.len()) {
                 let b = &nodes[j];
-                let (bx, by, br, _bb) = (b.bbox[0], b.bbox[1], b.bbox[2], b.bbox[3]);
+                let (bx, _by, br, _bb) = (b.bbox[0], b.bbox[1], b.bbox[2], b.bbox[3]);
                 if b.page as i64 - a.page as i64 > 1 {
                     break;
                 }

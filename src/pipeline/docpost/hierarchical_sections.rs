@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -125,7 +124,6 @@ pub fn apply(ctx: &Ctx, pages: &mut [Value], final_pages: &mut [Value]) -> Vec<V
         }
     }
     struct Group {
-        anchor: (usize, usize),
         rows: Vec<String>,
         members: Vec<Vec<i64>>,
     }
@@ -179,7 +177,6 @@ pub fn apply(ctx: &Ctx, pages: &mut [Value], final_pages: &mut [Value]) -> Vec<V
             }
             if current.is_none() {
                 groups.push(Group {
-                    anchor,
                     rows: Vec::new(),
                     members: Vec::new(),
                 });
