@@ -383,6 +383,20 @@ impl AneVisionEngine {
             for c in 0..VISION_DIM {
                 row[c] = f16_to_f32(raw.out_fp16[c * s + tok]);
             }
+        }
+        self.finish_from_hidden(&mut hidden, grid_h, grid_w)
+    }
+
+    /// token 主序隐藏状态的收尾：Post-LN + Pre-Norm + 空间合并 + Projector MLP。
+    pub(crate) fn finish_from_hidden(
+        &self,
+        hidden: &mut [f32],
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Vec<f32>> {
+        let n = grid_h * grid_w;
+        for tok in 0..n {
+            let row = &mut hidden[tok * VISION_DIM..(tok + 1) * VISION_DIM];
             layer_norm_inplace(row, &self.cpu.post_ln_w, &self.cpu.post_ln_b, 1e-6);
             layer_norm_inplace(row, &self.cpu.proj_pre_w, &self.cpu.proj_pre_b, 1e-6);
         }
