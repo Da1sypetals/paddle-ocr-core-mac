@@ -412,7 +412,39 @@ pub fn run_pages_in_memory(
     restructure::merge_tables_across_pages(&mut pages_final);
     restructure::assign_levels(&mut pages_final);
 
-    let all_blocks: Vec<FinalBlock> = pages_final.into_iter().flatten().collect();
+    // 与官方 restructure_pages 的 _mark_figure_noise_blocks 一致：装饰性小图
+    // 块在 Markdown 中省略，块省略后其图片也不保存。
+    let mut dropped_paths: HashSet<String> = HashSet::new();
+    let all_blocks: Vec<FinalBlock> = if docpost::Config::default().figure_noise {
+        let page_sizes: Vec<(i32, i32)> = pages
+            .iter()
+            .map(|p| (p.width() as i32, p.height() as i32))
+            .collect();
+        let dropped = figure_noise_dropped(&pages_final, &page_sizes);
+        dropped_paths = dropped
+            .iter()
+            .filter_map(|&(pi, bi)| {
+                pages_final
+                    .get(pi)
+                    .and_then(|b| b.get(bi))
+                    .and_then(|b| b.image_path.clone())
+            })
+            .collect();
+        let dropped_ref = &dropped;
+        pages_final
+            .into_iter()
+            .enumerate()
+            .flat_map(|(pi, blocks)| {
+                blocks
+                    .into_iter()
+                    .enumerate()
+                    .filter(move |(bi, _)| !dropped_ref.contains(&(pi, *bi)))
+                    .map(|(_, b)| b)
+            })
+            .collect()
+    } else {
+        pages_final.into_iter().flatten().collect()
+    };
     let (markdown_text, mut markdown_images) =
         markdown::blocks_to_markdown(&all_blocks, first_page_width);
     // imgs_in_doc 图片也并入 markdown_images（同名覆盖）。
@@ -433,6 +465,20 @@ pub fn run_pages_in_memory(
         }
     }
 
+    // 与官方 result.py 一致：被标记丢弃的图片路径从保存集中移除，
+    // 同路径被存活块保留或仍被正文引用时除外。
+    if !dropped_paths.is_empty() {
+        let kept_paths: HashSet<&str> = all_blocks
+            .iter()
+            .filter_map(|b| b.image_path.as_deref())
+            .collect();
+        markdown_images.retain(|(p, _)| {
+            !dropped_paths.contains(p)
+                || kept_paths.contains(p.as_str())
+                || markdown_text.contains(p.as_str())
+        });
+    }
+
     if let Some(cb) = progress_cb.as_deref_mut() {
         cb(1.0);
     }
@@ -441,6 +487,63 @@ pub fn run_pages_in_memory(
         images: markdown_images,
         page_count: pages.len(),
     })
+}
+
+/// 与官方 _mark_figure_noise_blocks 一致：收集图片类块引用（框归一化到
+/// 0..1000 网格），按 figure_noise.noise 规则（面积 <400、长宽比 >15、
+/// 或面积 <2500 且在其他至少 5 页同位重复）判定装饰性小图，
+/// 返回应从 Markdown 省略的 (page_idx, block_idx) 集合。
+fn figure_noise_dropped(
+    pages_blocks: &[Vec<FinalBlock>],
+    page_sizes: &[(i32, i32)],
+) -> std::collections::HashSet<(usize, usize)> {
+    const IGNORE: [&str; 7] = [
+        "number",
+        "footnote",
+        "header",
+        "header_image",
+        "footer",
+        "footer_image",
+        "aside_text",
+    ];
+    let mut refs: Vec<(i64, [i64; 4])> = Vec::new();
+    let mut owners: Vec<(usize, usize)> = Vec::new();
+    for (pi, blocks) in pages_blocks.iter().enumerate() {
+        let Some(&(pw, ph)) = page_sizes.get(pi) else {
+            continue;
+        };
+        if pw <= 0 || ph <= 0 {
+            continue;
+        }
+        for (bi, b) in blocks.iter().enumerate() {
+            if b.image.is_none() || IGNORE.contains(&b.label.as_str()) {
+                continue;
+            }
+            // use_layout_detection 为 true、use_chart_recognition 为 false 时
+            // seal 与 chart 同样计入图片类块。
+            if !matches!(b.label.as_str(), "image" | "seal" | "chart") {
+                continue;
+            }
+            let norm = |v: i32, size: i32| -> i64 {
+                docpost::textutil::py_round(v as f64 / size as f64 * 1000.0)
+                    .clamp(0.0, 1000.0) as i64
+            };
+            refs.push((
+                (pi + 1) as i64,
+                [
+                    norm(b.bbox[0], pw),
+                    norm(b.bbox[1], ph),
+                    norm(b.bbox[2], pw),
+                    norm(b.bbox[3], ph),
+                ],
+            ));
+            owners.push((pi, bi));
+        }
+    }
+    docpost::figure_noise::noise(&refs)
+        .into_iter()
+        .map(|i| owners[i])
+        .collect()
 }
 
 fn run_pdf_with_engine(
@@ -575,7 +678,7 @@ fn run_pdf_with_engine(
     // 图片类块时从原页图像按引擎框裁剪；最后走基础格式化（居中 div、宽度
     // 百分比、img_in_ 命名），不再用引擎渲染器的 pageN_ 裸引用格式。
     let first_page_width = pages.first().map(|p| p.width() as i32).unwrap_or(0);
-    let mut all_blocks: Vec<FinalBlock> = Vec::new();
+    let mut engine_pages: Vec<Vec<FinalBlock>> = Vec::new();
     for (page_idx, fin) in final_pages.iter().enumerate() {
         let page_img = &pages[page_idx];
         let (iw, ih) = (page_img.width() as f64, page_img.height() as f64);
@@ -590,6 +693,7 @@ fn run_pdf_with_engine(
                 }
             }
         }
+        let mut page_blocks: Vec<FinalBlock> = Vec::new();
         for b in docpost::text_features::dblocks(fin) {
             let label = docpost::text_features::dlabel(b).to_string();
             let nb = docpost::text_features::dbbox(b);
@@ -621,7 +725,7 @@ fn run_pdf_with_engine(
                 .get("title_level")
                 .and_then(|v| v.as_i64())
                 .map(|v| v as i32);
-            all_blocks.push(FinalBlock {
+            page_blocks.push(FinalBlock {
                 label,
                 bbox,
                 content: docpost::text_features::dcontent(b).to_string(),
@@ -633,7 +737,35 @@ fn run_pdf_with_engine(
                 global_group_id: 0,
             });
         }
+        engine_pages.push(page_blocks);
     }
+    // 与官方 restructure_pages 的 _mark_figure_noise_blocks 一致（引擎路径同样适用）。
+    let mut dropped_paths: HashSet<String> = HashSet::new();
+    if ctx.config.figure_noise {
+        let page_sizes: Vec<(i32, i32)> = pages
+            .iter()
+            .map(|p| (p.width() as i32, p.height() as i32))
+            .collect();
+        let dropped = figure_noise_dropped(&engine_pages, &page_sizes);
+        dropped_paths = dropped
+            .iter()
+            .filter_map(|&(pi, bi)| {
+                engine_pages
+                    .get(pi)
+                    .and_then(|b| b.get(bi))
+                    .and_then(|b| b.image_path.clone())
+            })
+            .collect();
+        for (pi, blocks) in engine_pages.iter_mut().enumerate() {
+            let mut i = 0usize;
+            blocks.retain(|_| {
+                let keep = !dropped.contains(&(pi, i));
+                i += 1;
+                keep
+            });
+        }
+    }
+    let mut all_blocks: Vec<FinalBlock> = engine_pages.into_iter().flatten().collect();
     let mut gid = 0usize;
     for b in all_blocks.iter_mut() {
         b.global_block_id = gid;
@@ -662,6 +794,19 @@ fn run_pdf_with_engine(
                 out_images.push((doc_img.path.clone(), doc_img.img.clone()));
             }
         }
+    }
+    // 与官方 result.py 一致：被标记丢弃的图片路径从保存集中移除，
+    // 同路径被存活块保留或仍被正文引用时除外。
+    if !dropped_paths.is_empty() {
+        let kept_paths: HashSet<&str> = all_blocks
+            .iter()
+            .filter_map(|b| b.image_path.as_deref())
+            .collect();
+        out_images.retain(|(p, _)| {
+            !dropped_paths.contains(p)
+                || kept_paths.contains(p.as_str())
+                || markdown_text.contains(p.as_str())
+        });
     }
     Ok(PdfOutput {
         markdown: markdown_text,

@@ -19,7 +19,7 @@ fn iou(a: [i64; 4], b: [i64; 4]) -> f64 {
     }
 }
 
-fn noise(refs: &[(i64, [i64; 4])]) -> HashSet<usize> {
+pub fn noise(refs: &[(i64, [i64; 4])]) -> HashSet<usize> {
     let mut out: HashSet<usize> = HashSet::new();
     for (i, (page, b)) in refs.iter().enumerate() {
         let w = (b[2] - b[0]).max(1) as f64;
