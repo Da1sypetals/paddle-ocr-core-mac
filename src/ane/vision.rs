@@ -160,7 +160,13 @@ impl AneVisionEngine {
                     .collect()
             });
             for res in loaded_res {
-                let vb = res?;
+                let vb = match res {
+                    Ok(vb) => vb,
+                    Err(e) => {
+                        tracing::warn!("ANE 桶加载失败，跳过该桶: {e}");
+                        continue;
+                    }
+                };
                 for k in &vb.segments {
                     if k.from_cache() {
                         cached_hits += 1;
@@ -175,7 +181,7 @@ impl AneVisionEngine {
                 (0..NUM_SEGS).map(|_| None).collect();
             let mut cached_seg_weights: Vec<Option<Vec<u8>>> = (0..NUM_SEGS).map(|_| None).collect();
 
-            for &sp in ANE_VISION_BUCKETS {
+            'bucket: for &sp in ANE_VISION_BUCKETS {
                 let in_bytes = (VISION_DIM + 2 * VISION_HEAD_DIM + 1) * sp * 2;
                 let out_bytes = VISION_DIM * sp * 2;
                 let mut segments = Vec::with_capacity(NUM_SEGS);
@@ -212,29 +218,45 @@ impl AneVisionEngine {
                     let kernel = match kernel {
                         Ok(k) => k,
                         Err(_) => {
-                            if raw_st_bytes.is_none() {
-                                raw_st_bytes = Some(
-                                    std::fs::read(&st_path)
-                                        .with_context(|| format!("read safetensors {st_path:?}"))?,
-                                );
+                            // 构建路径失败只跳过当前桶，不终止整个引擎加载。
+                            let built: Result<AneKernel> = (|| {
+                                if raw_st_bytes.is_none() {
+                                    raw_st_bytes = Some(
+                                        std::fs::read(&st_path).with_context(|| {
+                                            format!("read safetensors {st_path:?}")
+                                        })?,
+                                    );
+                                }
+                                if seg_blobs[seg].is_none() {
+                                    let st =
+                                        SafeTensors::deserialize(raw_st_bytes.as_ref().unwrap())
+                                            .with_context(|| {
+                                                format!("parse safetensors {st_path:?}")
+                                            })?;
+                                    let ls = seg * LAYERS_PER_SEG;
+                                    let le = ls + LAYERS_PER_SEG;
+                                    seg_blobs[seg] = Some(build_segment_int8_blob(&st, ls, le)?);
+                                }
+                                let (blob, offs) = seg_blobs[seg].as_ref().unwrap();
+                                let mil = gen_vision_seg_mil(LAYERS_PER_SEG, sp, offs);
+                                AneKernel::load_or_compile(
+                                    cache_dir,
+                                    &cache_key,
+                                    &mil,
+                                    blob,
+                                    in_bytes,
+                                    out_bytes,
+                                )
+                            })();
+                            match built {
+                                Ok(k) => k,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "ANE 桶构建失败，跳过该桶 sp={sp}: {e}"
+                                    );
+                                    continue 'bucket;
+                                }
                             }
-                            if seg_blobs[seg].is_none() {
-                                let st = SafeTensors::deserialize(raw_st_bytes.as_ref().unwrap())
-                                    .with_context(|| format!("parse safetensors {st_path:?}"))?;
-                                let ls = seg * LAYERS_PER_SEG;
-                                let le = ls + LAYERS_PER_SEG;
-                                seg_blobs[seg] = Some(build_segment_int8_blob(&st, ls, le)?);
-                            }
-                            let (blob, offs) = seg_blobs[seg].as_ref().unwrap();
-                            let mil = gen_vision_seg_mil(LAYERS_PER_SEG, sp, offs);
-                            AneKernel::load_or_compile(
-                                cache_dir,
-                                &cache_key,
-                                &mil,
-                                blob,
-                                in_bytes,
-                                out_bytes,
-                            )?
                         }
                     };
                     if kernel.from_cache() {
