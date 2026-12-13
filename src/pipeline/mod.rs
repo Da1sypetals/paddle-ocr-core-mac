@@ -54,7 +54,7 @@ pub fn write_pdf_output(output: &PdfOutput, output_dir: &Path, stem: &str) -> Re
         }
         // 与官方一致：PIL 默认 JPEG 质量 75（save 默认值），此处显式指定。
         let mut file = std::fs::File::create(&dest)?;
-        let mut encoder =
+        let encoder =
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 75);
         img.write_with_encoder(encoder)?;
     }
